@@ -174,6 +174,22 @@ run_health_check() {
   if [[ -f "$native_dir/dotktop-call-monitor.py" ]]; then
     python3 "$native_dir/dotktop-call-monitor.py" --self-test >>"$LOG_FILE" 2>&1 || return 1
   fi
+  if [[ -f "$native_dir/dotktop-webkit.py" ]]; then
+    python3 "$native_dir/dotktop-webkit.py" --self-check >>"$LOG_FILE" 2>&1 || return 1
+  fi
+  if [[ -d "$native_dir/embedded-shell" ]] && command -v node >/dev/null 2>&1; then
+    local js_file
+    for js_file in "$native_dir/embedded-shell/"*.js "$native_dir/embedded-shell/ui/"*.js; do
+      [[ -f "$js_file" ]] || continue
+      node --check "$js_file" >>"$LOG_FILE" 2>&1 || return 1
+    done
+    if [[ -f "$native_dir/embedded-shell/scripts/sync-observer.mjs" ]]; then
+      node "$native_dir/embedded-shell/scripts/sync-observer.mjs" --check >>"$LOG_FILE" 2>&1 || return 1
+    fi
+    if [[ -f "$native_dir/embedded-shell/main.js" ]]; then
+      node "$native_dir/embedded-shell/main.js" --self-check >>"$LOG_FILE" 2>&1 || return 1
+    fi
+  fi
   return 0
 }
 
@@ -256,7 +272,7 @@ done
 REPO_URL="$(read_cfg updater.repoUrl '')"
 BRANCH="$(read_cfg updater.branch 'main')"
 INSTALLED_SHA="$(read_cfg installedSha '')"
-INSTALLED_VER="$(read_cfg appVersion '0.4.0')"
+INSTALLED_VER="$(read_cfg appVersion '0.5.0')"
 
 if [[ "$MODE" == "--rollback" ]]; then
   if [[ -L "$PREVIOUS_LINK" && -d "$PREVIOUS_LINK" ]]; then

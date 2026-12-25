@@ -32,7 +32,7 @@ for p, k in [(sys.argv[1], "version"), (sys.argv[2], "appVersion")]:
             sys.exit(0)
     except Exception:
         pass
-print("0.4.0")
+print("0.5.0")
 PY
 )"
 
@@ -117,6 +117,7 @@ ln -sfn "$BASE_DIR/current/native/dotktop-updater.sh" "$BIN_DIR/dotktop-updater"
 ln -sfn "$BASE_DIR/current/native/dotktop-call-monitor.py" "$BIN_DIR/dotktop-call-monitor"
 ln -sfn "$BASE_DIR/current/native/dotktop-call-monitor-host.sh" "$BIN_DIR/dotktop-call-monitor-host"
 ln -sfn "$BASE_DIR/current/native/register-native-host.sh" "$BIN_DIR/dotktop-register-host"
+ln -sfn "$BASE_DIR/current/native/dotktop-poc-check.py" "$BIN_DIR/dotktop-poc-check"
 ln -sfn "$BIN_DIR/dotktop" "$BIN_DIR/dot-desktop"
 
 # Preserva configuração existente ou migra legado sem apagar o arquivo antigo
@@ -148,8 +149,8 @@ cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Type=Application
 Name=DOTKtop
-Comment=HUD flutuante nativo para o Dot oficial do ChatGPT
-Exec=$BIN_DIR/dotktop --hud
+Comment=Aplicativo autônomo para o Dot oficial do ChatGPT
+Exec=$BIN_DIR/dotktop
 Icon=$ICON_PATH
 Terminal=false
 Categories=Utility;Network;
@@ -172,5 +173,8 @@ fi
 echo "DOTKtop v$APP_VERSION instalado em $RELEASE_DIR (shaSource=$SHA_SOURCE, sha=${INSTALLED_SHA:-indisponivel})."
 echo "Ícone: $ICON_PATH"
 echo "Configuração XDG: $CONFIG_FILE"
-echo "Executar HUD: $BIN_DIR/dotktop"
-echo "Executar chat direto (Chrome app-mode): $BIN_DIR/dotktop --chat"
+echo "Executar DOTKtop (modo autônomo): $BIN_DIR/dotktop"
+echo "Diagnóstico de motores incorporados: $BIN_DIR/dotktop-poc-check"
+echo "Opcional (instalar runtime Electron para janela única completa):"
+echo "  npm --prefix \"$BASE_DIR/current/native/embedded-shell\" install"
+echo "Modo compatível opcional (HUD + Chrome externo): $BIN_DIR/dotktop --chrome-compat"

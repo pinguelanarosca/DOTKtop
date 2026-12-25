@@ -155,12 +155,14 @@ def get_state_dir() -> Path:
 def load_config(config_path: Optional[Path] = None) -> dict[str, Any]:
     path = config_path or get_config_path()
     defaults = {
-        "appVersion": "0.3.0",
-        "installedSha": "0000000",
+        "appVersion": "0.5.0",
+        "installedSha": "",
         "officialUrl": "https://chatgpt.com/dots",
+        "surfaceMode": "auto",
         "autostart": False,
         "alwaysOnTopRequested": False,
         "globalShortcut": "Super+Alt+D",
+        "permissions": {"microphone": "prompt"},
         "audio": {
             "enabled": True,
             "volume": 40,
@@ -490,13 +492,13 @@ def main() -> int:
             p_chat = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
             p_chat.add_css_class("dot-card")
             lbl_chat = Gtk.Label(
-                label="O chat, anexos e autenticação permanecem no cliente oficial Chrome/Chromium (sem iframe).",
+                label="Modo compatível ativo (sem janela incorporada). Para usar o Dot oficial na mesma janela sem Chrome externo, instale o shell incorporado (dotktop-poc-check).",
                 wrap=True,
                 xalign=0,
             )
             lbl_chat.add_css_class("dot-muted")
             p_chat.append(lbl_chat)
-            btn_open_chat = Gtk.Button(label="Abrir chat oficial no Chrome")
+            btn_open_chat = Gtk.Button(label="Abrir chat oficial (modo compatível)")
             btn_open_chat.add_css_class("dot-btn-primary")
             btn_open_chat.connect("clicked", lambda _b: subprocess.Popen([str(LAUNCHER), "--chat"], start_new_session=True))
             p_chat.append(btn_open_chat)
@@ -593,7 +595,7 @@ def main() -> int:
             p_cfg = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             p_cfg.add_css_class("dot-card")
             lbl_ver = Gtk.Label(
-                label=f"Versão {cfg.get('appVersion', '0.3.0')} · SHA {str(cfg.get('installedSha', ''))[:7]}",
+                label=f"Versão {cfg.get('appVersion', '0.5.0')} · SHA {str(cfg.get('installedSha', ''))[:7] or 'artifact'} · modo compatível",
                 xalign=0,
             )
             lbl_ver.add_css_class("dot-muted")

@@ -525,6 +525,57 @@ console.log('BG_V4_ISOLATION_OK');
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("BG_V4_ISOLATION_OK", res.stdout)
 
+    def test_07_autonomous_poc_probe_and_embedded_health_check(self):
+        # 1. Diagnóstico honesto do ambiente (sem fingir homologação real autenticada)
+        poc_res = subprocess.run([sys.executable, str(NATIVE_DIR / "dotktop-poc-check.py"), "--json"], capture_output=True, text=True, check=True)
+        poc = json.loads(poc_res.stdout)
+        self.assertIn(poc["recommendedMode"], ("embedded", "webkit", "chrome-compat", "unavailable"))
+        self.assertFalse(poc["realHomologation"]["chatgptDotAuthenticated"])
+        self.assertFalse(poc["realHomologation"]["officialVoiceWebRTC"])
+        self.assertTrue(poc["engines"]["embeddedElectron"]["observerPreloadReady"])
+
+        # 2. dotktop.sh --probe --json encaminha para dotktop-poc-check.py
+        probe_res = subprocess.run(["bash", str(NATIVE_DIR / "dotktop.sh"), "--probe", "--json"], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(probe_res.stdout)["recommendedMode"], poc["recommendedMode"])
+
+        # 3. Self-check do backend alternativo WebKitGTK e do shell Electron
+        subprocess.run([sys.executable, str(NATIVE_DIR / "dotktop-webkit.py"), "--self-check"], check=True, capture_output=True, text=True)
+        subprocess.run(["node", str(NATIVE_DIR / "embedded-shell" / "main.js"), "--self-check"], check=True, capture_output=True, text=True)
+
+        # 4. Atualizador rejeita release com JS quebrado dentro de native/embedded-shell/
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            home = tpath / "home"
+            cfg_dir = home / ".config" / "dotktop"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            remote_bare = tpath / "remote.git"
+            work = tpath / "work"
+            subprocess.run(["git", "init", "--bare", str(remote_bare)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(remote_bare), str(work)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.email", "test@dotktop.local"], check=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.name", "DOTKtop Test"], check=True)
+            subprocess.run(["git", "-C", str(work), "checkout", "-b", "main"], check=True, capture_output=True)
+            shutil.copytree(NATIVE_DIR, work / "native", ignore=shutil.ignore_patterns("__pycache__", "tests", "node_modules"))
+            (work / "native" / "embedded-shell" / "bad.js").write_text("function broken( { return ;", encoding="utf-8")
+            (work / "package.json").write_text(json.dumps({"name": "dotktop", "version": "0.5.1", "scripts": {"build": "true"}}), encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "bad embedded js"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"appVersion": "0.5.0", "installedSha": "", "updater": {"repoUrl": f"file://{remote_bare}", "branch": "main"}}),
+                encoding="utf-8",
+            )
+            env = {
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "XDG_DATA_HOME": str(home / ".local" / "share"),
+                "XDG_STATE_HOME": str(home / ".local" / "state"),
+                "PATH": os.environ["PATH"],
+            }
+            r_bad_js = subprocess.run(["bash", str(UPDATER_SH), "--update"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_bad_js.returncode, 19, r_bad_js.stdout + r_bad_js.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

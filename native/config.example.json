@@ -1,8 +1,10 @@
 {
-  "schemaVersion": 2,
-  "appVersion": "0.4.0",
+  "schemaVersion": 3,
+  "appVersion": "0.5.0",
   "installedSha": "",
   "officialUrl": "https://chatgpt.com/dots",
+  "surfaceMode": "auto",
+  "embeddedProfileDir": "embedded-profile",
   "browserEngine": "google-chrome",
   "profileDirectory": "Default",
   "autostart": false,
@@ -11,6 +13,9 @@
   "alwaysOnTopRequested": false,
   "globalShortcut": "Super+Alt+D",
   "openExternalLinksInDefaultBrowser": true,
+  "permissions": {
+    "microphone": "prompt"
+  },
   "geometry": {
     "collapsedX": 96,
     "collapsedY": 28,
@@ -24,7 +29,9 @@
     "volume": 40,
     "cooldownSeconds": 12,
     "distinctReconnectTone": true,
-    "bringToFrontOnDisconnect": true
+    "bringToFrontOnDisconnect": true,
+    "preferredInputDevice": "default",
+    "preferredOutputDevice": "default"
   },
   "recovery": {
     "enabled": false,

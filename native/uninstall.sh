@@ -12,16 +12,20 @@ APP_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/applications/dotktop.desktop"
 AUTOSTART_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/dotktop.desktop"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dotktop"
 
-# Para apenas o PID próprio do DOTKtop se ativo
-if [[ -f "$STATE_DIR/dotktop-hud.pid" ]]; then
-  PID="$(cat "$STATE_DIR/dotktop-hud.pid" 2>/dev/null || true)"
-  if [[ -n "$PID" && "$PID" =~ ^[0-9]+$ ]] && kill -0 "$PID" 2>/dev/null; then
-    CMD="$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null || true)"
-    if [[ "$CMD" == *"dotktop-hud.py"* ]]; then
-      kill "$PID" 2>/dev/null || true
+# Para apenas os PIDs próprios do DOTKtop se ativos
+for pid_spec in "dotktop-hud.pid:dotktop-hud.py" "dotktop-embedded.pid:embedded-shell" "dotktop-webkit.pid:dotktop-webkit.py"; do
+  pid_name="${pid_spec%%:*}"
+  pid_match="${pid_spec#*:}"
+  if [[ -f "$STATE_DIR/$pid_name" ]]; then
+    PID="$(cat "$STATE_DIR/$pid_name" 2>/dev/null || true)"
+    if [[ -n "$PID" && "$PID" =~ ^[0-9]+$ ]] && kill -0 "$PID" 2>/dev/null; then
+      CMD="$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null || true)"
+      if [[ "$CMD" == *"$pid_match"* ]]; then
+        kill "$PID" 2>/dev/null || true
+      fi
     fi
   fi
-fi
+done
 
 # Remove apenas manifests Native Messaging pertencentes ao DOTKtop (preserva alheios)
 if [[ -x "$BASE_DIR/current/native/register-native-host.sh" ]]; then
@@ -36,6 +40,7 @@ rm -f \
   "$BIN_DIR/dotktop-call-monitor" \
   "$BIN_DIR/dotktop-call-monitor-host" \
   "$BIN_DIR/dotktop-register-host" \
+  "$BIN_DIR/dotktop-poc-check" \
   "$BIN_DIR/dot-desktop"
 rm -f "$APP_FILE" "$AUTOSTART_FILE"
 rm -rf "$BASE_DIR" "$STATE_DIR"

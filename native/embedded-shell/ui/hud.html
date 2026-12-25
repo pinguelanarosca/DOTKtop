@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DOTKtop</title>
+  <link rel="stylesheet" href="hud.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="header">
+      <div class="brand">
+        <img id="avatar-small" class="avatar-small" src="../../assets/dotktop-avatar.png" alt="Dot" />
+        <div class="brand-text">
+          <div class="title">DOTKtop</div>
+          <div id="subtitle" class="muted">Conversa oficial · app autônomo</div>
+        </div>
+      </div>
+      <span id="state-badge" class="badge">Chamada inativa</span>
+    </header>
+
+    <nav class="nav" aria-label="Modos do DOTKtop">
+      <button type="button" data-mode="recolhido" class="nav-btn">Recolhido</button>
+      <button type="button" data-mode="chat" class="nav-btn active">Chat</button>
+      <button type="button" data-mode="chamada" class="nav-btn">Chamada</button>
+      <button type="button" data-mode="ajustes" class="nav-btn">Ajustes</button>
+    </nav>
+
+    <div id="mic-prompt" class="perm-prompt hidden" role="dialog" aria-label="Permissão de microfone">
+      <div class="perm-title">Permitir microfone para chatgpt.com?</div>
+      <div id="mic-prompt-origin" class="muted">https://chatgpt.com solicita acesso somente ao áudio para chamadas de voz.</div>
+      <div class="perm-actions">
+        <button type="button" id="btn-mic-once" class="btn-primary">Permitir desta vez</button>
+        <button type="button" id="btn-mic-always" class="btn-subtle">Sempre permitir</button>
+        <button type="button" id="btn-mic-deny" class="btn-danger">Negar</button>
+      </div>
+    </div>
+
+    <main class="content">
+      <!-- 01 RECOLHIDO -->
+      <section id="view-recolhido" class="view hidden">
+        <div class="card compact-card">
+          <div class="muted">Atalho global: <span id="lbl-shortcut">Super+Alt+D</span></div>
+          <div id="lbl-col-status" class="muted">Estado atual: Chamada inativa</div>
+          <button type="button" id="btn-expand-chat" class="btn-primary">Abrir Chat do Dot</button>
+        </div>
+      </section>
+
+      <!-- 02 CHAT (Área montada pela WebContentsView oficial https://chatgpt.com/dots) -->
+      <section id="view-chat" class="view chat-slot">
+        <div id="surface-placeholder" class="surface-placeholder">
+          <div class="title">Superfície oficial incorporada</div>
+          <div class="muted">
+            O shell nativo DOTKtop monta diretamente <strong>https://chatgpt.com/dots</strong> nesta área
+            (sem iframe, sem cópia de cookies e sem janela externa do Chrome).
+          </div>
+          <div class="muted small">
+            Autenticação, anexos, transcrições e chamadas de voz pertencem ao cliente oficial.
+          </div>
+        </div>
+      </section>
+
+      <!-- 03 CHAMADA -->
+      <section id="view-chamada" class="view hidden">
+        <div class="card call-card">
+          <img class="avatar-large" src="../../assets/dotktop-avatar.png" alt="Dot em chamada" />
+          <div id="lbl-call-state" class="call-title">Chamada inativa</div>
+          <div id="lbl-call-cause" class="muted center">Aguardando sinal do sensor interno da superfície oficial.</div>
+
+          <div id="alert-box" class="alert-box alert-critical hidden" role="alert">
+            <div id="lbl-alert-title" class="title">Chamada desconectada</div>
+            <div id="lbl-alert-body" class="muted">Perda de conexão detectada durante a chamada.</div>
+            <div id="lbl-recovery" class="muted hidden"></div>
+            <button type="button" id="btn-cancel-recovery" class="btn-subtle hidden">Cancelar retomada</button>
+            <div class="row">
+              <button type="button" id="btn-alert-reopen" class="btn-primary flex1">Reabrir chamada</button>
+              <button type="button" id="btn-alert-ack" class="btn-subtle">Reconhecer</button>
+            </div>
+          </div>
+
+          <div class="row full-w">
+            <button type="button" id="btn-reopen-call" class="btn-primary flex1">Ir para a chamada oficial</button>
+            <button type="button" id="btn-reload-official" class="btn-subtle">Recarregar</button>
+          </div>
+          <div class="row full-w">
+            <button type="button" id="btn-test-drop" class="btn-subtle flex1">Testar queda</button>
+            <button type="button" id="btn-test-reconnect" class="btn-subtle flex1">Testar reconexão</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 04 AJUSTES -->
+      <section id="view-ajustes" class="view hidden">
+        <div class="card settings-card">
+          <div class="setting-row">
+            <div>
+              <div class="title">Versão e superfície</div>
+              <div id="lbl-version" class="muted">DOTKtop v0.5.0 · shell incorporado</div>
+            </div>
+            <span id="lbl-monitor-mode" class="badge">Monitor local</span>
+          </div>
+
+          <div class="setting-row">
+            <label for="sel-mic-perm" class="title">Permissão de microfone</label>
+            <select id="sel-mic-perm" class="select">
+              <option value="prompt">Perguntar sempre</option>
+              <option value="allow">Permitir em chatgpt.com</option>
+              <option value="deny">Bloquear</option>
+            </select>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="title">Perfil isolado</div>
+              <div id="lbl-profile-path" class="muted small">~/.local/share/dotktop/embedded-profile</div>
+            </div>
+          </div>
+
+          <div class="row">
+            <button type="button" id="btn-open-external" class="btn-subtle flex1">Abrir no navegador padrão</button>
+          </div>
+
+          <div class="divider"></div>
+          <div class="title">Atualizador Git (com rollback)</div>
+          <div class="row">
+            <button type="button" data-upd="--check" class="btn-subtle flex1">Verificar</button>
+            <button type="button" data-upd="--update" class="btn-primary flex1">Atualizar</button>
+            <button type="button" data-upd="--rollback" class="btn-subtle flex1">Rollback</button>
+          </div>
+          <pre id="updater-log" class="log">Pronto para consultar o repositório Git configurado.</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="hud.js"></script>
+</body>
+</html>
