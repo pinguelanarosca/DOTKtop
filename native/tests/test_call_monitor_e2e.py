@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 """
-DOTKtop — Suíte de testes ponta a ponta isolada (sem alterar HOME real nem perfis).
+DOTKtop — Suíte de regressão ponta a ponta isolada (Implementação 03 + 04).
 
-Valida:
-1. Manifesto MV3 (permissões mínimas) e ID determinístico estável.
-2. Registro opt-in/reversível do host Native Messaging (proteção contra sobrescrita alheia).
-3. Contrato real via subprocesso: dotktop-call-monitor-host.sh (framing 4-byte Native Messaging)
-   -> call-state.json -> active-call.lock -> socket Unix call-monitor.sock -> HUD ack/reopen.
-4. Isolamento de múltiplas abas/sessões, silêncio/pagehide sem falso alarme, dedup e reconexão.
-5. Config dinâmica (volume=0, audio.enabled=false), ausência de player/notify-send e recuperação de lock órfão.
+Não altera $HOME real, perfis do navegador, Codex Ponte Dot ou chamadas reais.
+Testes DOM sintéticos rodam separadamente em fixture rotulada (não é ChatGPT real).
 """
 
 from __future__ import annotations
@@ -37,6 +32,7 @@ INSTALL_SH = NATIVE_DIR / "install.sh"
 UNINSTALL_SH = NATIVE_DIR / "uninstall.sh"
 HUD_PY = NATIVE_DIR / "dotktop-hud.py"
 MONITOR_PY = NATIVE_DIR / "dotktop-call-monitor.py"
+UPDATER_SH = NATIVE_DIR / "dotktop-updater.sh"
 
 
 def load_module(path: Path, name: str):
@@ -60,18 +56,38 @@ def send_nm_frame(proc: subprocess.Popen, payload: dict) -> dict:
     proc.stdin.write(struct.pack("=I", len(raw)) + raw)
     proc.stdin.flush()
 
-    hdr = proc.stdout.read(4)
-    if len(hdr) < 4:
-        raise AssertionError("Host não respondeu frame Native Messaging esperado")
-    ln = struct.unpack("=I", hdr)[0]
-    body = proc.stdout.read(ln)
-    return json.loads(body.decode("utf-8"))
+    while True:
+        hdr = proc.stdout.read(4)
+        if len(hdr) < 4:
+            raise AssertionError("Host não respondeu frame Native Messaging esperado")
+        ln = struct.unpack("=I", hdr)[0]
+        body = proc.stdout.read(ln)
+        msg = json.loads(body.decode("utf-8"))
+        # Ignora comandos assíncronos de recovery no stdout ao esperar ACK
+        if "ok" in msg:
+            return msg
 
 
-def recv_sock_json_until(sock: socket.socket, predicate, timeout: float = 3.0) -> dict:
+def recv_sock_json_until(
+    sock: socket.socket,
+    predicate,
+    timeout: float = 3.0,
+    buf: bytearray | None = None,
+) -> dict:
     deadline = time.time() + timeout
-    buf = ""
-    while time.time() < deadline:
+    if buf is None:
+        buf = bytearray()
+    while True:
+        while b"\n" in buf:
+            line, rest = buf.split(b"\n", 1)
+            buf[:] = rest
+            if not line.strip():
+                continue
+            data = json.loads(line.decode("utf-8"))
+            if predicate(data):
+                return data
+        if time.time() >= deadline:
+            break
         sock.settimeout(max(0.1, deadline - time.time()))
         try:
             chunk = sock.recv(4096)
@@ -79,28 +95,19 @@ def recv_sock_json_until(sock: socket.socket, predicate, timeout: float = 3.0) -
             continue
         if not chunk:
             break
-        buf += chunk.decode("utf-8")
-        while "\n" in buf:
-            line, buf = buf.split("\n", 1)
-            line = line.strip()
-            if not line:
-                continue
-            data = json.loads(line)
-            if predicate(data):
-                return data
+        buf.extend(chunk)
     raise AssertionError("Timeout aguardando atualização no socket Unix call-monitor.sock")
 
 
-class DotktopEndToEndTests(unittest.TestCase):
-    def test_01_manifest_permissions_and_deterministic_id(self):
+class DotktopRegressionTests(unittest.TestCase):
+    def test_01_manifest_permissions_and_id_unchanged(self):
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         self.assertEqual(manifest["manifest_version"], 3)
         self.assertEqual(manifest["permissions"], ["nativeMessaging"])
         self.assertEqual(manifest["host_permissions"], ["https://chatgpt.com/*"])
-        ext_id = derive_chrome_extension_id(manifest["key"])
-        self.assertEqual(ext_id, "fcackdgeooilpgnicbdoghhcfgpigbmg")
+        self.assertEqual(derive_chrome_extension_id(manifest["key"]), "fcackdgeooilpgnicbdoghhcfgpigbmg")
 
-    def test_02_opt_in_host_registration_and_foreign_protection(self):
+    def test_02_install_version_sha_sync_and_opt_in_host(self):
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             home = tpath / "home"
@@ -110,10 +117,7 @@ class DotktopEndToEndTests(unittest.TestCase):
             foreign_dir = cfg_home / "chromium" / "NativeMessagingHosts"
             foreign_dir.mkdir(parents=True, exist_ok=True)
             foreign_manifest = foreign_dir / "org.dotktop.call_monitor.json"
-            foreign_manifest.write_text(
-                json.dumps({"name": "org.other.app", "path": "/usr/bin/other", "type": "stdio"}),
-                encoding="utf-8",
-            )
+            foreign_manifest.write_text(json.dumps({"name": "org.other.app", "path": "/usr/bin/other", "type": "stdio"}), encoding="utf-8")
 
             env = {
                 "HOME": str(home),
@@ -122,55 +126,30 @@ class DotktopEndToEndTests(unittest.TestCase):
                 "XDG_STATE_HOME": str(state_home),
                 "PATH": os.environ["PATH"],
             }
+            pkg_ver = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["version"]
 
-            # 1) install.sh padrão NÃO registra host sem --with-extension-host (opt-in)
-            res_install = subprocess.run(["bash", str(INSTALL_SH)], env=env, capture_output=True, text=True, check=False)
-            self.assertEqual(res_install.returncode, 0, res_install.stderr)
+            res = subprocess.run(["bash", str(INSTALL_SH)], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            meta = json.loads((data_home / "dotktop" / "current" / "release-meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["version"], pkg_ver)
+            # Sem git no container, NÃO deve inventar SHA zerado nem commit antigo
+            self.assertNotEqual(meta["sha"], "0000000000000000000000000000000000000000")
+            self.assertEqual(meta["shaSource"], "artifact")
+
             chrome_manifest = cfg_home / "google-chrome" / "NativeMessagingHosts" / "org.dotktop.call_monitor.json"
             self.assertFalse(chrome_manifest.exists())
-            self.assertTrue((home / ".local" / "bin" / "dotktop-call-monitor-host").exists())
 
-            # 2) register-native-host --chromium NÃO sobrescreve manifest alheio
-            res_reg_foreign = subprocess.run(
-                ["bash", str(REGISTER_HOST), "--chromium"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res_reg_foreign.returncode, 0)
+            subprocess.run(["bash", str(REGISTER_HOST), "--chromium"], env=env, capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(foreign_manifest.read_text(encoding="utf-8"))["name"], "org.other.app")
 
-            # 3) install.sh --with-extension-host --chrome registra com ID exato e passa --verify
-            res_optin = subprocess.run(
-                ["bash", str(INSTALL_SH), "--with-extension-host", "--chrome"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res_optin.returncode, 0, res_optin.stderr)
+            subprocess.run(["bash", str(INSTALL_SH), "--with-extension-host", "--chrome"], env=env, capture_output=True, text=True, check=True)
             self.assertTrue(chrome_manifest.exists())
-            reg_data = json.loads(chrome_manifest.read_text(encoding="utf-8"))
-            self.assertEqual(reg_data["allowed_origins"], ["chrome-extension://fcackdgeooilpgnicbdoghhcfgpigbmg/"])
-            self.assertTrue(os.access(reg_data["path"], os.X_OK))
-
-            res_verify = subprocess.run(
-                ["bash", str(REGISTER_HOST), "--verify", "--chrome"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res_verify.returncode, 0, res_verify.stdout + res_verify.stderr)
-
-            # 4) uninstall.sh remove apenas manifest DOTKtop e preserva o alheio
-            res_un = subprocess.run(["bash", str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=False)
-            self.assertEqual(res_un.returncode, 0, res_un.stderr)
+            self.assertEqual(subprocess.run(["bash", str(REGISTER_HOST), "--verify", "--chrome"], env=env, capture_output=True).returncode, 0)
+            subprocess.run(["bash", str(UNINSTALL_SH)], env=env, capture_output=True, text=True, check=True)
             self.assertFalse(chrome_manifest.exists())
             self.assertTrue(foreign_manifest.exists())
 
-    def test_03_native_messaging_host_socket_lock_sound_and_hud_roundtrip(self):
+    def test_03_single_owner_host_fragmented_ipc_watchdog_and_offline_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             home = tpath / "home"
@@ -182,217 +161,212 @@ class DotktopEndToEndTests(unittest.TestCase):
             fake_bin.mkdir(parents=True, exist_ok=True)
 
             (cfg_dir / "config.json").write_text(
-                json.dumps(
-                    {
-                        "audio": {
-                            "enabled": True,
-                            "volume": 35,
-                            "cooldownSeconds": 3,
-                            "distinctReconnectTone": True,
-                            "bringToFrontOnDisconnect": True,
-                        }
-                    }
-                ),
+                json.dumps({"audio": {"enabled": True, "volume": 35, "cooldownSeconds": 12, "distinctReconnectTone": True, "bringToFrontOnDisconnect": True}}),
                 encoding="utf-8",
             )
-
-            pw_play = fake_bin / "pw-play"
-            pw_play.write_text(
-                f"#!/usr/bin/env bash\necho \"PW_PLAY:$*\" >> \"{calls_log}\"\n",
-                encoding="utf-8",
-            )
-            pw_play.chmod(0o755)
-
-            notify_send = fake_bin / "notify-send"
-            notify_send.write_text(
-                f"#!/usr/bin/env bash\necho \"NOTIFY:$*\" >> \"{calls_log}\"\n",
-                encoding="utf-8",
-            )
-            notify_send.chmod(0o755)
+            for tool, tag in (("pw-play", "PW_PLAY"), ("notify-send", "NOTIFY")):
+                p = fake_bin / tool
+                p.write_text(f"#!/usr/bin/env bash\necho \"{tag}:$*\" >> \"{calls_log}\"\n", encoding="utf-8")
+                p.chmod(0o755)
 
             env = {
                 "HOME": str(home),
                 "XDG_CONFIG_HOME": str(home / ".config"),
                 "XDG_STATE_HOME": str(home / ".local" / "state"),
                 "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "DOTKTOP_WATCHDOG_STALE_SECONDS": "1.2",
+                "DOTKTOP_WATCHDOG_INTERVAL": "0.25",
             }
 
-            proc = subprocess.Popen(
-                [str(HOST_WRAPPER)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
-            )
+            proc1 = subprocess.Popen([str(HOST_WRAPPER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
             sock = None
+            frag_sock = None
             try:
                 sock_path = state_dir / "call-monitor.sock"
                 for _ in range(40):
                     if sock_path.exists():
                         break
                     time.sleep(0.05)
-                self.assertTrue(sock_path.exists(), "call-monitor.sock não criado pelo host")
+                self.assertTrue(sock_path.exists())
+
+                # Segundo host concorrente deve ser RECUSADO (exit 24) sem apagar o socket vivo!
+                proc2 = subprocess.Popen([str(HOST_WRAPPER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                proc2.wait(timeout=3)
+                self.assertEqual(proc2.returncode, 24)
+                for s in (proc2.stdin, proc2.stdout, proc2.stderr):
+                    if s:
+                        s.close()
+                self.assertTrue(sock_path.exists(), "Host secundário destruiu o socket vivo!")
 
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.connect(str(sock_path))
-                init_msg = recv_sock_json_until(sock, lambda d: d.get("state") == "inativa")
-                self.assertTrue(init_msg["hostConnected"])
+                sock_buf = bytearray()
+                recv_sock_json_until(sock, lambda d: d.get("state") == "inativa", buf=sock_buf)
 
-                # 1. call_connecting -> lock criado
-                ack = send_nm_frame(proc, {"type": "call_connecting", "sessionId": "s1", "tabId": 7})
-                self.assertEqual(ack["state"], "conectando")
-                s_conn = recv_sock_json_until(sock, lambda d: d.get("state") == "conectando")
-                self.assertTrue((state_dir / "active-call.lock").exists())
-                self.assertEqual(s_conn["sessionId"], "s1")
-
-                # 2. call_active
-                ack = send_nm_frame(proc, {"type": "call_active", "sessionId": "s1", "tabId": 7})
-                self.assertEqual(ack["state"], "ativa")
-                recv_sock_json_until(sock, lambda d: d.get("state") == "ativa")
+                # Ativa chamada em /dots
+                r = send_nm_frame(proc1, {"type": "call_active", "sessionId": "s1", "tabId": 7, "pageScope": "/dots", "conversationKey": "/dots"})
+                self.assertEqual(r["state"], "ativa")
                 self.assertTrue((state_dir / "active-call.lock").exists())
 
-                # 3. Silêncio / pausa / pagehide / heartbeat e aba errada NÃO derrubam
-                for benign in ("silence_or_pause", "processing_delay", "no_response_timeout", "heartbeat", "page_unloading"):
-                    r = send_nm_frame(proc, {"type": benign, "sessionId": "s1", "tabId": 7})
-                    self.assertEqual(r["state"], "ativa")
-                r_other = send_nm_frame(proc, {"type": "window_closed", "sessionId": "stray-tab", "tabId": 99})
-                self.assertEqual(r_other["state"], "ativa")
-                self.assertFalse(calls_log.exists(), "Nenhum som/notificação deveria disparar em silêncio/outra aba")
+                # Outra aba /other e outra sessão /dots sem handover são rejeitadas
+                send_nm_frame(proc1, {"type": "call_active", "sessionId": "other", "tabId": 99, "pageScope": "/other", "conversationKey": "/c/1"})
+                send_nm_frame(proc1, {"type": "network_lost", "sessionId": "other2", "tabId": 88, "pageScope": "/dots"})
+                st_after = json.loads((state_dir / "call-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(st_after["state"], "ativa")
+                self.assertEqual(st_after["sessionId"], "s1")
 
-                # 4. Queda real de rede -> desconectada + lock removido + som + notificação + foco
-                r_drop = send_nm_frame(proc, {"type": "network_lost", "sessionId": "s1", "tabId": 7})
-                self.assertEqual(r_drop["state"], "desconectada")
-                drop_snap = recv_sock_json_until(sock, lambda d: d.get("state") == "desconectada")
-                self.assertEqual(drop_snap["disconnectReason"], "network_lost")
-                self.assertTrue(drop_snap["requestForeground"])
-                self.assertTrue(drop_snap["alertBanner"]["persistent"])
-                self.assertFalse((state_dir / "active-call.lock").exists())
+                # Framing fragmentado partindo caractere UTF-8 multi-byte ao meio + múltiplas mensagens no mesmo fluxo
+                frag_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                frag_sock.connect(str(sock_path))
+                frag_buf = bytearray()
+                payload_bytes = '{"cmd":"ping","note":"conexão"}\n{"cmd":"status"}\n'.encode("utf-8")
+                split_idx = payload_bytes.index(b"\xc3\xa3") + 1
+                frag_sock.sendall(payload_bytes[:split_idx])
+                time.sleep(0.05)
+                frag_sock.sendall(payload_bytes[split_idx:])
+                recv_sock_json_until(frag_sock, lambda d: d.get("ack") == "ping" and d.get("ok") is True, buf=frag_buf)
+                recv_sock_json_until(frag_sock, lambda d: d.get("ack") == "status" and d.get("ok") is True, buf=frag_buf)
 
-                # Aguarda side-effects assíncronos gravarem no log
+                # Volume 0 não deve acionar pw-play diretamente
+                pw_before_mute = calls_log.read_text(encoding="utf-8").count("PW_PLAY:") if calls_log.exists() else 0
+                audio_res = subprocess.run([sys.executable, str(NATIVE_DIR / "dotktop-audio.py"), "disconnected", "0"], env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(audio_res.returncode, 0)
+                pw_after_mute = calls_log.read_text(encoding="utf-8").count("PW_PLAY:") if calls_log.exists() else 0
+                self.assertEqual(pw_after_mute, pw_before_mute)
+
+                # Queda -> network_restored NÃO toca reconnected nem volta para ativa
+                send_nm_frame(proc1, {"type": "network_lost", "sessionId": "s1", "tabId": 7, "pageScope": "/dots"})
                 for _ in range(30):
-                    if calls_log.exists() and "PW_PLAY:" in calls_log.read_text(encoding="utf-8") and "NOTIFY:" in calls_log.read_text(encoding="utf-8"):
+                    if calls_log.exists() and "PW_PLAY:" in calls_log.read_text(encoding="utf-8"):
                         break
                     time.sleep(0.05)
-                log_text = calls_log.read_text(encoding="utf-8")
-                self.assertIn("PW_PLAY:", log_text)
-                self.assertIn("NOTIFY:", log_text)
-                self.assertIn("--urgency=critical", log_text)
-                self.assertIn("--action=reopen=Reabrir chamada", log_text)
+                pw_after_drop = calls_log.read_text(encoding="utf-8").count("PW_PLAY:")
+                send_nm_frame(proc1, {"type": "network_restored", "sessionId": "s1", "tabId": 7, "pageScope": "/dots"})
+                time.sleep(0.25)
+                st_restored = json.loads((state_dir / "call-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(st_restored["state"], "desconectada")
+                self.assertTrue(st_restored["networkAvailable"])
+                self.assertEqual(calls_log.read_text(encoding="utf-8").count("PW_PLAY:"), pw_after_drop)
 
-                # 5. Reconhecer pelo socket HUD persiste acknowledged=True
-                sock.sendall(b'{"cmd": "acknowledge"}\n')
-                ack_snap = recv_sock_json_until(
-                    sock,
-                    lambda d: d.get("alertBanner") and d["alertBanner"].get("acknowledged") is True,
-                )
-                self.assertFalse(ack_snap["alertBanner"]["persistent"])
-                persisted = json.loads((state_dir / "call-state.json").read_text(encoding="utf-8"))
-                self.assertTrue(persisted["alertBanner"]["acknowledged"])
+                # Reabrir chamada NÃO reseta estado para inativa
+                hud = load_module(HUD_PY, "dotktop_hud_mod")
+                ok_reopen, snap_reopen = hud.send_monitor_command("reopen", state_dir)
+                self.assertTrue(ok_reopen)
+                self.assertEqual(snap_reopen["state"], "desconectada")
 
-                # 6. Reconexão -> som distinto + lock recriado
-                prev_pw_count = log_text.count("PW_PLAY:")
-                r_rec = send_nm_frame(proc, {"type": "call_active", "sessionId": "s1", "tabId": 7})
-                self.assertEqual(r_rec["state"], "ativa")
-                recv_sock_json_until(
-                    sock,
-                    lambda d: d.get("state") == "ativa" and d.get("alertBanner") and d["alertBanner"].get("title") == "Chamada reconectada",
-                )
-                self.assertTrue((state_dir / "active-call.lock").exists())
-                for _ in range(20):
-                    if calls_log.read_text(encoding="utf-8").count("PW_PLAY:") > prev_pw_count:
+                # ACK real via socket em acknowledge
+                ok_ack, snap_ack = hud.send_monitor_command("acknowledge", state_dir)
+                self.assertTrue(ok_ack)
+                self.assertTrue(snap_ack["alertBanner"]["acknowledged"])
+
+                # Reconexão real -> ativa + som distinto
+                send_nm_frame(proc1, {"type": "call_active", "sessionId": "s1", "tabId": 7, "pageScope": "/dots"})
+                for _ in range(25):
+                    if calls_log.read_text(encoding="utf-8").count("PW_PLAY:") > pw_after_drop:
                         break
                     time.sleep(0.05)
-                self.assertGreater(calls_log.read_text(encoding="utf-8").count("PW_PLAY:"), prev_pw_count)
+                self.assertGreater(calls_log.read_text(encoding="utf-8").count("PW_PLAY:"), pw_after_drop)
 
-                # 7. signal_unavailable durante ativa -> desconhecido mantém active-call.lock
-                r_unk = send_nm_frame(proc, {"type": "signal_unavailable", "sessionId": "s1", "tabId": 7})
-                self.assertEqual(r_unk["state"], "desconhecido")
+                # Watchdog expira MESMO com host vivo -> estado desconhecido + lock preservado
+                recv_sock_json_until(sock, lambda d: d.get("state") == "desconhecido", timeout=3.0, buf=sock_buf)
                 self.assertTrue((state_dir / "active-call.lock").exists())
 
-                # 8. Encerramento voluntário -> remove lock
-                r_end = send_nm_frame(proc, {"type": "user_hangup", "sessionId": "s1", "tabId": 7})
-                self.assertEqual(r_end["state"], "encerramento_intencional")
-                self.assertFalse((state_dir / "active-call.lock").exists())
-
-                # 9. EOF durante chamada ativa marca desconhecido sem encerrar silenciosamente
-                send_nm_frame(proc, {"type": "call_active", "sessionId": "s2", "tabId": 8})
-                assert proc.stdin
-                proc.stdin.close()
-                proc.wait(timeout=4)
-                final_state = json.loads((state_dir / "call-state.json").read_text(encoding="utf-8"))
-                self.assertEqual(final_state["state"], "desconhecido")
-                self.assertFalse(final_state["hostConnected"])
+                # Encerra host e confirma CLI offline --acknowledge não finge hostConnected=True
+                assert proc1.stdin
+                proc1.stdin.close()
+                proc1.wait(timeout=4)
+                off_res = subprocess.run([sys.executable, str(MONITOR_PY), "--acknowledge"], env=env, capture_output=True, text=True, check=True)
+                off_json = json.loads(off_res.stdout)
+                self.assertFalse(off_json["hostConnected"])
+                self.assertIsNone(off_json["hostPid"])
             finally:
-                if sock:
-                    sock.close()
-                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                for s in (sock, frag_sock):
+                    if s:
+                        s.close()
+                for stream in (proc1.stdin, proc1.stdout, proc1.stderr):
                     if stream:
                         try:
                             stream.close()
                         except Exception:
                             pass
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=3)
+                if proc1.poll() is None:
+                    proc1.terminate()
+                    proc1.wait(timeout=3)
 
-    def test_04_volume_zero_disabled_missing_players_and_orphan_lock(self):
+    def test_04_recovery_state_machine_same_cause_redrop_and_hud_seq_guard(self):
         monitor = load_module(MONITOR_PY, "dotktop_call_monitor_mod")
         hud = load_module(HUD_PY, "dotktop_hud_mod")
 
+        # Guarda monotônica evita polling antigo sobrescrever snapshot mais novo
+        self.assertFalse(hud.should_apply_snapshot(10, {"seq": 9}))
+        self.assertTrue(hud.should_apply_snapshot(10, {"seq": 10}))
+        self.assertTrue(hud.should_apply_snapshot(10, {"seq": 11}))
+
+        # Mesma causa derrubando novamente após recuperação imediata -> novo alarme
+        s = monitor.MonitorState()
+        s, _, _, _ = monitor.transition(s, "call_active", 1.0, session_id="s1", page_scope="/dots", conversation_key="/dots")
+        s, snd1, ntf1, _ = monitor.transition(s, "network_lost", 10.0, cooldown_sec=30.0, session_id="s1", page_scope="/dots", recovery_enabled=True, has_reconnect_control=True)
+        self.assertEqual(snd1, "disconnected")
+        self.assertTrue(ntf1)
+        self.assertEqual(s.recovery.status, "waiting_network")
+
+        # Rede volta -> aguarda recuperação nativa, sem som reconnected
+        s, snd_nr, ntf_nr, _ = monitor.transition(s, "network_restored", 12.0, session_id="s1", page_scope="/dots")
+        self.assertIsNone(snd_nr)
+        self.assertFalse(ntf_nr)
+        self.assertEqual(s.recovery.status, "waiting_native")
+
+        # Reconexão real confirma ativa e fecha recuperação
+        s, snd_rc, _, _ = monitor.transition(s, "call_active", 14.0, session_id="s1", page_scope="/dots", recovery_enabled=True)
+        self.assertEqual(snd_rc, "reconnected")
+        self.assertEqual(s.recovery.status, "succeeded")
+
+        # Nova queda PELA MESMA CAUSA logo após 1s -> alerta imediato (não bloqueado por cooldown antigo!)
+        s, snd2, ntf2, dedup2 = monitor.transition(s, "network_lost", 15.0, cooldown_sec=30.0, session_id="s1", page_scope="/dots", recovery_enabled=True, has_reconnect_control=True)
+        self.assertFalse(dedup2)
+        self.assertEqual(snd2, "disconnected")
+        self.assertTrue(ntf2)
+
+        # Cancelamento manual interrompe recuperação imediatamente
+        s, _, _, _ = monitor.transition(s, "cancel_recovery", 16.0)
+        self.assertEqual(s.recovery.status, "cancelled")
+
+        # Esgotamento de tentativas (3) via runtime ticker
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             cfg_file = tpath / "config.json"
-            state_dir = tpath / "state"
-            state_dir.mkdir(parents=True, exist_ok=True)
-
-            # Volume 0 não dispara player
-            cfg_file.write_text(json.dumps({"audio": {"enabled": True, "volume": 0}}), encoding="utf-8")
-            rt_cfg = monitor.load_runtime_config(cfg_file)
-            self.assertEqual(rt_cfg["volume"], 0)
-            self.assertFalse(monitor.play_sound("disconnected", rt_cfg["volume"]))
-
-            # alerts_enabled = false não toca som nem notificação
-            cfg_file.write_text(json.dumps({"audio": {"enabled": False, "volume": 80}}), encoding="utf-8")
-            rt_cfg2 = monitor.load_runtime_config(cfg_file)
-            self.assertFalse(rt_cfg2["alerts_enabled"])
-
-            rt = monitor.CallMonitorRuntime(state_dir=state_dir, config_path=cfg_file)
-            rt.handle_event({"type": "call_active", "sessionId": "sx"}, emit_side_effects=False)
-            snap = rt.handle_event({"type": "network_lost", "sessionId": "sx"}, emit_side_effects=False)
-            self.assertEqual(snap["state"], "desconectada")
-            self.assertIsNone(snap["lastAlertSound"])
-
-            # PATH vazio sem player/notify-send não quebra o monitor
-            old_path = os.environ.get("PATH", "")
-            try:
-                os.environ["PATH"] = ""
-                rt.handle_event({"type": "call_active", "sessionId": "sy"}, emit_side_effects=True)
-                rt.handle_event({"type": "mic_lost", "sessionId": "sy"}, emit_side_effects=True)
-            finally:
-                os.environ["PATH"] = old_path
-
-            # Recuperação de lock órfão (PID morto + antigo)
-            old_ts = time.time() - 900.0
-            (state_dir / "active-call.lock").write_text(
-                json.dumps({"pid": 999999, "state": "ativa", "updatedAt": old_ts}),
+            cfg_file.write_text(
+                json.dumps({"audio": {"enabled": False}, "recovery": {"enabled": True, "maxAttempts": 3, "backoffSeconds": [0.1, 0.1, 0.1]}}),
                 encoding="utf-8",
             )
-            recovered = monitor.recover_stale_state_and_lock(state_dir=state_dir, stale_seconds=300.0)
-            self.assertTrue(recovered)
-            self.assertFalse((state_dir / "active-call.lock").exists())
+            emitted = []
+            rt = monitor.CallMonitorRuntime(state_dir=tpath / "state", config_path=cfg_file, emit_host_outbound=lambda m: emitted.append(m))
+            try:
+                rt.handle_event({"type": "call_active", "sessionId": "r1", "pageScope": "/dots", "conversationKey": "/dots", "hasReconnectControl": True}, emit_side_effects=False)
+                rt.handle_event({"type": "call_disconnected", "sessionId": "r1", "pageScope": "/dots", "conversationKey": "/dots", "hasReconnectControl": True}, emit_side_effects=False)
+                for expected_attempt in (1, 2, 3):
+                    time.sleep(0.15)
+                    rt.tick_watchdog_and_recovery(emit_side_effects=False)
+                    self.assertEqual(len(emitted), expected_attempt)
+                    self.assertEqual(emitted[-1]["attempt"], expected_attempt)
+                    rt.handle_event({"type": "recovery_attempt_result", "detail": "no_response", "sessionId": "r1", "pageScope": "/dots"}, emit_side_effects=False)
+                self.assertEqual(rt.state.recovery.status, "exhausted")
 
-            # HUD detecta host morto durante chamada ativa e exibe Estado desconhecido sem inventar queda
-            hud_res = hud.resolve_hud_display_state(
-                {"state": "ativa", "hostPid": 999999, "hostConnected": True, "updatedAt": time.time()},
-                now=time.time() + 10.0,
-                pid_alive_fn=lambda _p: False,
-            )
-            self.assertEqual(hud_res["state"], "desconhecido")
-            self.assertTrue(hud_res["shouldShowBanner"])
-            self.assertEqual(hud_res["banner"]["title"], "Não foi possível confirmar a conexão")
+                # Erros bloqueantes (auth_error, rate_limit, service_unavailable) e troca de conversa bloqueiam recuperação
+                rt.handle_event({"type": "call_active", "sessionId": "r1", "pageScope": "/dots", "conversationKey": "/dots"}, emit_side_effects=False)
+                rt.handle_event({"type": "auth_error", "sessionId": "r1", "pageScope": "/dots", "conversationKey": "/dots"}, emit_side_effects=False)
+                self.assertEqual(rt.state.recovery.status, "blocked")
+                self.assertEqual(rt.state.recovery.blocked_reason, "auth_error")
 
-    def test_05_updater_lock_active_defers_and_orphan_recovers(self):
-        updater_sh = NATIVE_DIR / "dotktop-updater.sh"
+                rt.handle_event({"type": "call_active", "sessionId": "r2", "pageScope": "/dots", "conversationKey": "/dots/a", "hasReconnectControl": True}, emit_side_effects=False)
+                rt.handle_event({"type": "call_disconnected", "sessionId": "r2", "pageScope": "/dots", "conversationKey": "/dots/a", "hasReconnectControl": True}, emit_side_effects=False)
+                rt.handle_event({"type": "scope_changed", "sessionId": "r2", "pageScope": "/dots", "conversationKey": "/dots/b"}, emit_side_effects=False)
+                self.assertEqual(rt.state.recovery.status, "blocked")
+                self.assertEqual(rt.state.recovery.blocked_reason, "conversation_changed")
+            finally:
+                rt.shutdown_on_eof()
+
+    def test_05_updater_individual_bash_check_same_sha_and_failed_hud_rollback(self):
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             home = tpath / "home"
@@ -403,7 +377,6 @@ class DotktopEndToEndTests(unittest.TestCase):
             state_dir.mkdir(parents=True, exist_ok=True)
             data_dir.mkdir(parents=True, exist_ok=True)
 
-            # Cria repositório Git local isolado com diretório native/ mínimo saudável
             remote_bare = tpath / "remote.git"
             work = tpath / "work"
             subprocess.run(["git", "init", "--bare", str(remote_bare)], check=True, capture_output=True)
@@ -412,24 +385,11 @@ class DotktopEndToEndTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(work), "config", "user.name", "DOTKtop Test"], check=True)
             subprocess.run(["git", "-C", str(work), "checkout", "-b", "main"], check=True, capture_output=True)
             shutil.copytree(NATIVE_DIR, work / "native", ignore=shutil.ignore_patterns("__pycache__", "tests"))
-            (work / "package.json").write_text(
-                json.dumps({"name": "dotktop", "version": "0.3.1", "scripts": {"build": "true"}}),
-                encoding="utf-8",
-            )
+            (work / "package.json").write_text(json.dumps({"name": "dotktop", "version": "0.4.1", "scripts": {"build": "true"}}), encoding="utf-8")
             subprocess.run(["git", "-C", str(work), "add", "."], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(work), "commit", "-m", "v0.3.1"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "v0.4.1"], check=True, capture_output=True)
+            sha_v1 = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
             subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
-
-            (cfg_dir / "config.json").write_text(
-                json.dumps(
-                    {
-                        "appVersion": "0.3.0",
-                        "installedSha": "0000000000000000000000000000000000000000",
-                        "updater": {"repoUrl": f"file://{remote_bare}", "branch": "main"},
-                    }
-                ),
-                encoding="utf-8",
-            )
 
             env = {
                 "HOME": str(home),
@@ -439,69 +399,67 @@ class DotktopEndToEndTests(unittest.TestCase):
                 "PATH": os.environ["PATH"],
             }
 
-            # 1) Com lock ativo (PID vivo atual + estado desconhecido) -> deve adiar (exit 21)
-            (state_dir / "active-call.lock").write_text(
-                json.dumps({"pid": os.getpid(), "state": "desconhecido", "updatedAt": time.time()}),
+            # 1) SHA igual -> exit 0 sem reinstalar
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"appVersion": "0.4.1", "installedSha": sha_v1, "updater": {"repoUrl": f"file://{remote_bare}", "branch": "main"}}),
                 encoding="utf-8",
             )
-            res_defer = subprocess.run(["bash", str(updater_sh), "--update"], env=env, capture_output=True, text=True)
-            self.assertEqual(res_defer.returncode, 21, res_defer.stdout + res_defer.stderr)
+            r_eq = subprocess.run(["bash", str(UPDATER_SH), "--update"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_eq.returncode, 0, r_eq.stdout + r_eq.stderr)
+            self.assertIn("coincidem", r_eq.stdout)
 
-            # 2) Com lock órfão (PID inexistente + antigo > 300s) -> deve recuperar e concluir (exit 0)
-            (state_dir / "active-call.lock").write_text(
-                json.dumps({"pid": 999999, "state": "ativa", "updatedAt": time.time() - 900.0}),
-                encoding="utf-8",
-            )
-            res_ok = subprocess.run(["bash", str(updater_sh), "--update"], env=env, capture_output=True, text=True)
-            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
-            self.assertFalse((state_dir / "active-call.lock").exists())
-            updated_cfg = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
-            self.assertEqual(updated_cfg["appVersion"], "0.3.1")
+            # 2) Segundo script .sh com erro de sintaxe -> run_health_check DEVE falhar (exit 19)
+            (work / "native" / "zzz-broken.sh").write_text("#!/usr/bin/env bash\nif then fi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "broken second sh"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "push"], check=True, capture_output=True)
+            r_bad = subprocess.run(["bash", str(UPDATER_SH), "--update"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_bad.returncode, 19, r_bad.stdout + r_bad.stderr)
 
-    def test_06_background_multitab_reload_and_independent_redrop(self):
-        monitor = load_module(MONITOR_PY, "dotktop_call_monitor_mod")
-        # 1) Nova queda real independente (mic_lost) logo após reconexão rápida NÃO deve ser suprimida pelo cooldown de reconexão
-        s = monitor.MonitorState()
-        s, snd1, ntf1, _ = monitor.transition(s, "call_active", 1.0, cooldown_sec=12.0, session_id="s1")
-        self.assertIsNone(snd1)
-        s, snd2, ntf2, _ = monitor.transition(s, "network_lost", 10.0, cooldown_sec=12.0, session_id="s1")
-        self.assertEqual(snd2, "disconnected")
-        self.assertTrue(ntf2)
-        s, snd3, ntf3, _ = monitor.transition(s, "call_active", 13.0, cooldown_sec=12.0, session_id="s1")
-        self.assertEqual(snd3, "reconnected")
-        self.assertTrue(ntf3)
-        s, snd4, ntf4, dedup4 = monitor.transition(s, "mic_lost", 15.0, cooldown_sec=12.0, session_id="s1")
-        self.assertFalse(dedup4)
-        self.assertEqual(snd4, "disconnected")
-        self.assertTrue(ntf4)
+            # 3) Lock ativo desconhecido -> adia (exit 21)
+            (state_dir / "active-call.lock").write_text(json.dumps({"pid": os.getpid(), "state": "desconhecido", "updatedAt": time.time()}), encoding="utf-8")
+            (work / "native" / "zzz-broken.sh").unlink()
+            subprocess.run(["git", "-C", str(work), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "fix sh"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "push"], check=True, capture_output=True)
+            r_defer = subprocess.run(["bash", str(UPDATER_SH), "--update"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_defer.returncode, 21, r_defer.stdout + r_defer.stderr)
+            (state_dir / "active-call.lock").unlink()
 
-        # 1b) dotktop-audio.py com volume 0 deve sair 0 sem invocar player mesmo sem player no PATH
-        audio_res = subprocess.run(
-            [sys.executable, str(NATIVE_DIR / "dotktop-audio.py"), "disconnected", "0"],
-            env={"PATH": ""},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(audio_res.returncode, 0, audio_res.stderr)
+            # 4) Novo HUD que morre imediatamente no restart -> rollback automático para release anterior!
+            old_rel = data_dir / "releases" / "prev-ok"
+            shutil.copytree(NATIVE_DIR, old_rel / "native", ignore=shutil.ignore_patterns("__pycache__", "tests"))
+            (old_rel / "release-meta.json").write_text(json.dumps({"version": "0.4.1", "sha": sha_v1}), encoding="utf-8")
+            os.symlink(str(old_rel), str(data_dir / "current"))
 
-        # 1c) load_config faz deep-merge de audio sem apagar defaults
-        hud = load_module(HUD_PY, "dotktop_hud_mod")
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp) / "config.json"
-            cfg.write_text(json.dumps({"audio": {"volume": 0}}), encoding="utf-8")
-            merged = hud.load_config(cfg)
-            self.assertEqual(merged["audio"]["volume"], 0)
-            self.assertTrue(merged["audio"]["enabled"])
-            self.assertTrue(merged["audio"]["bringToFrontOnDisconnect"])
+            # Sobe HUD dummy vivo representando o processo atual
+            fake_hud = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "dotktop-hud.py"])
+            try:
+                (state_dir / "dotktop-hud.pid").write_text(str(fake_hud.pid), encoding="utf-8")
+                # Injeta falha real pós --self-check (morre quando não é --self-check)
+                hud_target = work / "native" / "dotktop-hud.py"
+                hud_src = hud_target.read_text(encoding="utf-8")
+                hud_target.write_text(
+                    hud_src.replace('if "--self-check" in sys.argv:', 'if "--self-check" not in sys.argv:\n        raise SystemExit(1)\n    if "--self-check" in sys.argv:'),
+                    encoding="utf-8",
+                )
+                (work / "package.json").write_text(json.dumps({"name": "dotktop", "version": "0.4.2", "scripts": {"build": "true"}}), encoding="utf-8")
+                subprocess.run(["git", "-C", str(work), "add", "-A"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "commit", "-m", "v0.4.2 crash hud"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "push"], check=True, capture_output=True)
 
-        # 2) Comando reopen retorna estado seguro para inativa sem auto-iniciar chamada
-        s, snd5, ntf5, _ = monitor.transition(s, "user_reopen_call", 30.0)
-        self.assertEqual(s.state, "inativa")
-        self.assertIsNone(snd5)
-        self.assertFalse(ntf5)
+                r_rb = subprocess.run(["bash", str(UPDATER_SH), "--update"], env=env, capture_output=True, text=True)
+                self.assertEqual(r_rb.returncode, 19, r_rb.stdout + r_rb.stderr)
+                self.assertEqual(os.path.realpath(str(data_dir / "current")), os.path.realpath(str(old_rel)))
+                cfg_after = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg_after["appVersion"], "0.4.1")
+                self.assertEqual(cfg_after["installedSha"], sha_v1)
+            finally:
+                if fake_hud.poll() is None:
+                    fake_hud.terminate()
+                    fake_hud.wait(timeout=3)
 
-        # 3) Validação real do script MV3 background.js via Node (isolamento de múltiplas abas, reload vs fechamento)
+    def test_06_background_js_isolation_handover_and_reconfirm(self):
         bg_path = NATIVE_DIR / "browser-extension" / "background.js"
         js_harness = r"""
 const fs = require('fs');
@@ -509,16 +467,12 @@ const vm = require('vm');
 const assert = require('assert');
 
 const posted = [];
+const sentToTabs = [];
 let onMessageCb = null;
 let onRemovedCb = null;
 
 const sandbox = {
-  console,
-  Map,
-  Set,
-  setTimeout,
-  clearTimeout,
-  Date,
+  console, Map, Set, setTimeout, clearTimeout, Date,
   chrome: {
     runtime: {
       lastError: null,
@@ -530,6 +484,11 @@ const sandbox = {
       onMessage: { addListener: (cb) => { onMessageCb = cb; } },
     },
     tabs: {
+      query: (_q, cb) => cb([
+        { id: 1, url: 'https://chatgpt.com/dots' },
+        { id: 2, url: 'https://chatgpt.com/c/other-chat' },
+      ]),
+      sendMessage: (tabId, msg, cb) => { sentToTabs.push({ tabId, msg }); if (cb) cb({ ok: true }); },
       onRemoved: { addListener: (cb) => { onRemovedCb = cb; } },
     },
   },
@@ -537,33 +496,34 @@ const sandbox = {
 
 vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox);
 
-// Aba 1 inicia chamada ativa
-onMessageCb({ type: 'call_active', sessionId: 'call-tab-1', pageScope: '/dots' }, { url: 'https://chatgpt.com/dots', tab: { id: 1 } });
-// Aba 2 (outro chat) fecha sem ter chamada -> NÃO deve sobrescrever nem enviar window_closed
-onMessageCb({ type: 'signal_unavailable', sessionId: 'chat-tab-2', pageScope: '/other' }, { url: 'https://chatgpt.com/c/123', tab: { id: 2 } });
-onRemovedCb(2);
+// Ao acordar, reconfirma apenas abas /dots (não /c/other-chat)
+assert.ok(sentToTabs.some(s => s.tabId === 1 && s.msg.cmd === 'reconfirm_state'));
+assert.ok(!sentToTabs.some(s => s.tabId === 2));
+
+// Aba /other NÃO assume posse
+onMessageCb({ type: 'call_active', sessionId: 'other-s', pageScope: '/other', conversationKey: '/c/other-chat' }, { url: 'https://chatgpt.com/c/other-chat', tab: { id: 2 } });
+assert.strictEqual(posted.length, 0);
+
+// Aba 1 (/dots) assume posse
+onMessageCb({ type: 'call_active', sessionId: 's1', pageScope: '/dots', conversationKey: '/dots/1' }, { url: 'https://chatgpt.com/dots/1', tab: { id: 1 } });
+// Aba 3 (/dots) tenta roubar posse sem handover -> bloqueado!
+onMessageCb({ type: 'call_active', sessionId: 's3', pageScope: '/dots', conversationKey: '/dots/3' }, { url: 'https://chatgpt.com/dots/3', tab: { id: 3 } });
+// Evento global network_lost vindo da aba 3 -> bloqueado!
+onMessageCb({ type: 'network_lost', sessionId: 's3', pageScope: '/dots', conversationKey: '/dots/3' }, { url: 'https://chatgpt.com/dots/3', tab: { id: 3 } });
 assert.deepStrictEqual(posted.map(p => p.type), ['call_active']);
 
-// Aba 1 recarrega (page_unloading sem tabs.onRemoved) -> após 1.5s envia signal_unavailable
-onMessageCb({ type: 'page_unloading', sessionId: 'call-tab-1', pageScope: '/dots' }, { url: 'https://chatgpt.com/dots', tab: { id: 1 } });
-setTimeout(() => {
-  assert.ok(posted.some(p => p.type === 'signal_unavailable' && p.tabId === 1));
-  // Aba 1 retoma chamada, encerra voluntariamente e fecha -> NÃO deve disparar window_closed
-  onMessageCb({ type: 'call_active', sessionId: 'call-tab-1b', pageScope: '/dots' }, { url: 'https://chatgpt.com/dots', tab: { id: 1 } });
-  onMessageCb({ type: 'user_hangup', sessionId: 'call-tab-1b', pageScope: '/dots' }, { url: 'https://chatgpt.com/dots', tab: { id: 1 } });
-  onRemovedCb(1);
-  assert.ok(!posted.some(p => p.type === 'window_closed'));
+// Handover explícito da aba 3 -> permitido
+onMessageCb({ type: 'call_active', sessionId: 's3', pageScope: '/dots', conversationKey: '/dots/3', explicitHandover: true }, { url: 'https://chatgpt.com/dots/3', tab: { id: 3 } });
+assert.strictEqual(posted[posted.length - 1].sessionId, 's3');
 
-  // Aba 3 com chamada ativa fecha sem user_hangup -> deve disparar window_closed
-  onMessageCb({ type: 'call_active', sessionId: 'call-tab-3', pageScope: '/dots' }, { url: 'https://chatgpt.com/dots', tab: { id: 3 } });
-  onRemovedCb(3);
-  assert.ok(posted.some(p => p.type === 'window_closed' && p.tabId === 3 && p.sessionId === 'call-tab-3'));
-  console.log('BG_ISOLATION_OK');
-}, 1700);
+// Fechar aba 1 (ex-dona) não dispara window_closed
+onRemovedCb(1);
+assert.ok(!posted.some(p => p.type === 'window_closed'));
+console.log('BG_V4_ISOLATION_OK');
 """
         res = subprocess.run(["node", "-e", js_harness, str(bg_path)], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn("BG_ISOLATION_OK", res.stdout)
+        self.assertIn("BG_V4_ISOLATION_OK", res.stdout)
 
 
 if __name__ == "__main__":

@@ -168,6 +168,11 @@ def load_config(config_path: Optional[Path] = None) -> dict[str, Any]:
             "distinctReconnectTone": True,
             "bringToFrontOnDisconnect": True,
         },
+        "recovery": {
+            "enabled": False,
+            "maxAttempts": 3,
+            "backoffSeconds": [3, 10, 30],
+        },
         "updater": {"repoUrl": "https://github.com/pinguelanarosca/DOTKtop.git", "branch": "main"},
     }
     if not path.exists():
@@ -208,25 +213,39 @@ def read_call_state_file(state_dir: Optional[Path] = None) -> Optional[dict[str,
         return None
 
 
-def send_monitor_command(cmd_name: str, state_dir: Optional[Path] = None) -> bool:
+def send_monitor_command(cmd_name: str, state_dir: Optional[Path] = None, timeout: float = 1.2) -> tuple[bool, Optional[dict[str, Any]]]:
+    """Envia comando ao monitor e só retorna True com ACK explícito confirmado."""
     sdir = state_dir or get_state_dir()
     sock_path = sdir / "call-monitor.sock"
     if sock_path.exists():
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(0.8)
+        sock.settimeout(timeout)
         try:
             sock.connect(str(sock_path))
-            # Lê snapshot inicial enviado na conexão para não confundir com a confirmação
-            try:
-                sock.recv(4096)
-            except socket.timeout:
-                pass
-            sock.sendall((json.dumps({"cmd": cmd_name}) + "\n").encode("utf-8"))
-            try:
-                sock.recv(4096)
-            except socket.timeout:
-                pass
-            return True
+            sock.sendall((json.dumps({"cmd": cmd_name}, ensure_ascii=False) + "\n").encode("utf-8"))
+            deadline = time.time() + timeout
+            buf = bytearray()
+            while time.time() < deadline:
+                sock.settimeout(max(0.05, deadline - time.time()))
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while b"\n" in buf:
+                    raw_line, rest = buf.split(b"\n", 1)
+                    buf = bytearray(rest)
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        parsed = json.loads(raw_line.decode("utf-8"))
+                    except Exception:
+                        continue
+                    if parsed.get("ack") == cmd_name:
+                        return bool(parsed.get("ok") is True), parsed.get("snapshot")
+            return False, None
         except OSError:
             pass
         finally:
@@ -235,17 +254,38 @@ def send_monitor_command(cmd_name: str, state_dir: Optional[Path] = None) -> boo
             except OSError:
                 pass
 
-    # Fallback se o host Native Messaging não estiver conectado em socket (ex.: após queda/crash do Chrome)
-    cli_flag = {"acknowledge": "--acknowledge", "reopen": "--reopen"}.get(cmd_name)
+    # Fallback CLI seguro apenas se o host não estiver acessível em socket
+    cli_flag = {
+        "acknowledge": "--acknowledge",
+        "reopen": "--reopen",
+        "cancel_recovery": "--cancel-recovery",
+    }.get(cmd_name)
     if cli_flag and CALL_MONITOR.exists():
         try:
             env = os.environ.copy()
             env["XDG_STATE_HOME"] = str(sdir.parent)
-            subprocess.run([sys.executable, str(CALL_MONITOR), cli_flag], env=env, capture_output=True, check=False)
-            return True
+            res = subprocess.run(
+                [sys.executable, str(CALL_MONITOR), cli_flag],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return True, json.loads(res.stdout)
         except Exception:
-            return False
-    return False
+            return False, None
+    return False, None
+
+
+def should_apply_snapshot(last_seq: int, incoming: Optional[dict[str, Any]]) -> bool:
+    if not isinstance(incoming, dict):
+        return False
+    inc_seq = incoming.get("seq")
+    if isinstance(inc_seq, int) and last_seq > 0 and inc_seq < last_seq:
+        return False
+    return True
 
 
 def resolve_hud_display_state(
@@ -260,10 +300,12 @@ def resolve_hud_display_state(
 
     if not raw_snap:
         return {
+            "seq": 0,
             "state": "inativa",
             "stateLabel": "Chamada inativa",
             "causeLabel": "Aguardando sinal suportado do cliente oficial (extensão opt-in ou ações do HUD).",
             "banner": None,
+            "recovery": {"status": "idle", "attempt": 0, "maxAttempts": 3, "reason": None},
             "shouldShowBanner": False,
             "shouldPresentWindow": False,
             "lastAlertAt": 0.0,
@@ -303,11 +345,14 @@ def resolve_hud_display_state(
         and bool(raw_snap.get("requestForeground", True))
     )
 
+    recovery = raw_snap.get("recovery") if isinstance(raw_snap.get("recovery"), dict) else {"status": "idle", "attempt": 0, "maxAttempts": 3, "reason": None}
     return {
+        "seq": int(raw_snap.get("seq", 0) or 0),
         "state": state,
         "stateLabel": STATE_LABELS.get(state, state),
         "causeLabel": cause_label,
         "banner": banner,
+        "recovery": recovery,
         "shouldShowBanner": show_banner,
         "shouldPresentWindow": should_present,
         "lastAlertAt": last_alert_at,
@@ -368,6 +413,7 @@ def main() -> int:
             super().__init__(application_id="org.dotktop.hud")
             self._stop_sock = threading.Event()
             self._last_presented_alert_at = 0.0
+            self._last_applied_seq = 0
 
         def do_activate(self):
             provider = Gtk.CssProvider()
@@ -477,16 +523,26 @@ def main() -> int:
             lbl_alert_title = Gtk.Label(label="", wrap=True, xalign=0)
             lbl_alert_title.add_css_class("dot-title")
             lbl_alert_body = Gtk.Label(label="", wrap=True, xalign=0)
+            lbl_recovery = Gtk.Label(label="", wrap=True, xalign=0)
+            lbl_recovery.add_css_class("dot-muted")
+            lbl_recovery.set_visible(False)
             alert_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
 
             def on_reopen_clicked(_b):
-                send_monitor_command("reopen", state_dir)
+                ok, snap = send_monitor_command("reopen", state_dir)
                 subprocess.Popen([str(LAUNCHER), "--reopen-call"], start_new_session=True)
-                apply_raw_snapshot(read_call_state_file(state_dir))
+                if ok and snap:
+                    apply_raw_snapshot(snap)
 
             def on_ack_clicked(_b):
-                send_monitor_command("acknowledge", state_dir)
-                apply_raw_snapshot(read_call_state_file(state_dir))
+                ok, snap = send_monitor_command("acknowledge", state_dir)
+                if ok and snap:
+                    apply_raw_snapshot(snap)
+
+            def on_cancel_recovery(_b):
+                ok, snap = send_monitor_command("cancel_recovery", state_dir)
+                if ok and snap:
+                    apply_raw_snapshot(snap)
 
             btn_alert_reopen = Gtk.Button(label="Reabrir chamada")
             btn_alert_reopen.add_css_class("dot-btn-primary")
@@ -497,10 +553,17 @@ def main() -> int:
             btn_alert_ack.add_css_class("dot-btn-subtle")
             btn_alert_ack.connect("clicked", on_ack_clicked)
 
+            btn_cancel_rec = Gtk.Button(label="Cancelar retomada")
+            btn_cancel_rec.add_css_class("dot-btn-subtle")
+            btn_cancel_rec.connect("clicked", on_cancel_recovery)
+            btn_cancel_rec.set_visible(False)
+
             alert_actions.append(btn_alert_reopen)
             alert_actions.append(btn_alert_ack)
             alert_box.append(lbl_alert_title)
             alert_box.append(lbl_alert_body)
+            alert_box.append(lbl_recovery)
+            alert_box.append(btn_cancel_rec)
             alert_box.append(alert_actions)
             alert_box.set_visible(False)
             p_call.append(alert_box)
@@ -567,8 +630,12 @@ def main() -> int:
             stack.add_named(p_cfg, "ajustes")
 
             def apply_raw_snapshot(raw: Optional[dict[str, Any]]) -> bool:
+                if raw is not None and not should_apply_snapshot(self._last_applied_seq, raw):
+                    return False
                 current_cfg = load_config()
                 resolved = resolve_hud_display_state(raw, cfg=current_cfg)
+                if resolved["seq"] > self._last_applied_seq:
+                    self._last_applied_seq = resolved["seq"]
                 st = resolved["state"]
                 lbl_badge.set_label(resolved["stateLabel"])
                 for cls in ("dot-badge-live", "dot-badge-warn", "dot-badge-danger"):
@@ -583,6 +650,21 @@ def main() -> int:
                 lbl_state.set_label(f"Estado: {resolved['stateLabel']}")
                 lbl_cause.set_label(resolved["causeLabel"])
                 lbl_col_status.set_label(f"Estado atual: {resolved['stateLabel']}")
+
+                rec = resolved.get("recovery") or {}
+                rec_status = rec.get("status", "idle")
+                rec_reason = rec.get("reason") or ""
+                if rec_status in ("waiting_network", "waiting_native", "attempting"):
+                    lbl_recovery.set_label(f"Retomada ({rec.get('attempt', 0)}/{rec.get('maxAttempts', 3)}): {rec_reason}")
+                    lbl_recovery.set_visible(True)
+                    btn_cancel_rec.set_visible(True)
+                elif rec_status in ("blocked", "exhausted", "cancelled", "manual_required") and rec_reason:
+                    lbl_recovery.set_label(f"Retomada: {rec_reason}")
+                    lbl_recovery.set_visible(True)
+                    btn_cancel_rec.set_visible(False)
+                else:
+                    lbl_recovery.set_visible(False)
+                    btn_cancel_rec.set_visible(False)
 
                 if resolved["shouldShowBanner"] and resolved["banner"]:
                     b = resolved["banner"]

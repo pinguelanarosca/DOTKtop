@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # DOTKtop — Atualizador Git/Release integrado (escopo do usuário, SEM sudo).
-# Correções da Implementação 02:
-# - Lock de concorrência (evita duas atualizações simultâneas).
-# - Nunca remove o diretório atualmente ativo.
-# - Respeita lockfile real: package-lock.json (npm ci), bun.lock (bun install) ou fallback npm install.
-# - Garante chmod +x em todos os scripts após atualização.
-# - Checagem real de saúde pós-instalação (sintaxe bash/python + --self-check + --self-test).
-# - Reinício exclusivo do DOTKtop via PID file (nunca encerra Chrome ou Codex Ponte Dot).
-# - Persiste appVersion e installedSha consistentemente na atualização E no rollback.
-# - Protege origem já configurada (exige --confirm-origin-change para trocar).
+# Implementação 04:
+# - run_health_check valida CADA script .sh e .py individualmente (corrige glob bash -n).
+# - Revalida active-call.lock imediatamente antes da troca de symlink E antes do reinício do HUD.
+# - Nunca atualiza/reinicia quando chamada está ativa, conectando, reconectando ou desconhecida.
+# - restart_hud_only verifica que o novo processo HUD realmente permanece vivo; se falhar,
+#   faz rollback automático consistente de symlink + appVersion/installedSha + HUD anterior.
+# - Nunca encerra Chrome, Chromium, chamada ativa ou Codex Ponte Dot.
 
 set -euo pipefail
 
@@ -40,7 +38,6 @@ log() {
   printf '%s [%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$level" "$*" | tee -a "$LOG_FILE"
 }
 
-# Lock atômico contra execução concorrente
 if ! mkdir "$MUTEX_DIR" 2>/dev/null; then
   log "ERROR" "Outra instância do atualizador DOTKtop já está em execução."
   exit 22
@@ -54,12 +51,9 @@ read_cfg() {
   python3 - "$CONFIG_FILE" "$1" "$2" <<'PY'
 import json, sys
 path, dotted, default = sys.argv[1], sys.argv[2], sys.argv[3]
-if not path:
-    print(default); sys.exit(0)
 try:
-    with open(path, 'r', encoding='utf-8') as f:
-        data = json.load(f)
-except FileNotFoundError:
+    data = json.load(open(path, 'r', encoding='utf-8'))
+except Exception:
     print(default); sys.exit(0)
 cur = data
 for part in dotted.split('.'):
@@ -75,15 +69,17 @@ write_version_meta() {
   local target_sha="$1"
   local target_version="$2"
   python3 - "$CONFIG_FILE" "$target_sha" "$target_version" <<'PY'
-import json, sys
+import json, os, sys, tempfile
 cfg_path, new_sha, new_ver = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(cfg_path, 'r', encoding='utf-8') as f:
     data = json.load(f)
 data['installedSha'] = new_sha
 data['appVersion'] = new_ver
-with open(cfg_path, 'w', encoding='utf-8') as f:
+fd, tmp = tempfile.mkstemp(prefix='.cfg.', dir=os.path.dirname(cfg_path))
+with os.fdopen(fd, 'w', encoding='utf-8') as f:
     json.dump(data, f, indent=2, ensure_ascii=False)
     f.write('\n')
+os.replace(tmp, cfg_path)
 PY
 }
 
@@ -102,13 +98,76 @@ except Exception:
 PY
 }
 
+check_call_lock() {
+  if [[ ! -f "$CALL_LOCK" ]]; then
+    echo "NONE"
+    return 0
+  fi
+  python3 - "$CALL_LOCK" <<'PY'
+import json, os, sys, time
+p = sys.argv[1]
+now = time.time()
+try:
+    data = json.load(open(p, 'r', encoding='utf-8'))
+    pid = data.get('pid')
+    state = data.get('state', 'desconhecido')
+    updated = float(data.get('updatedAt', 0) or 0)
+    alive = isinstance(pid, int) and pid > 0
+    if alive:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            alive = False
+    if not alive and (now - updated) >= 300:
+        print("STALE")
+    else:
+        print(f"ACTIVE:{state}")
+except Exception:
+    try:
+        age = now - os.stat(p).st_mtime
+        print("STALE" if age >= 300 else "ACTIVE:desconhecido")
+    except Exception:
+        print("ACTIVE:desconhecido")
+PY
+}
+
+ensure_no_active_call_or_defer() {
+  local context_label="$1"
+  local lock_status
+  lock_status="$(check_call_lock)"
+  if [[ "$lock_status" == "NONE" ]]; then
+    return 0
+  fi
+  if [[ "$lock_status" == "STALE" ]]; then
+    log "WARN" "Lock órfão recuperado ($CALL_LOCK) em $context_label; prosseguindo."
+    rm -f "$CALL_LOCK"
+    return 0
+  fi
+  log "WARN" "Operação adiada em $context_label ($lock_status)."
+  return 21
+}
+
 run_health_check() {
   local rel_dir="$1"
   local native_dir="$rel_dir/native"
   [[ -d "$native_dir" ]] || return 1
-  chmod +x "$native_dir/"*.sh "$native_dir/"*.py 2>/dev/null || true
-  bash -n "$native_dir/"*.sh || return 1
-  python3 -m py_compile "$native_dir/"*.py || return 1
+  local script
+  local sh_count=0
+  for script in "$native_dir/"*.sh; do
+    [[ -f "$script" ]] || continue
+    chmod +x "$script" 2>/dev/null || true
+    bash -n "$script" >>"$LOG_FILE" 2>&1 || return 1
+    sh_count=$((sh_count + 1))
+  done
+  [[ $sh_count -gt 0 ]] || return 1
+
+  local py_file
+  for py_file in "$native_dir/"*.py; do
+    [[ -f "$py_file" ]] || continue
+    chmod +x "$py_file" 2>/dev/null || true
+    python3 -m py_compile "$py_file" >>"$LOG_FILE" 2>&1 || return 1
+  done
+
   if [[ -f "$native_dir/dotktop-hud.py" ]]; then
     python3 "$native_dir/dotktop-hud.py" --self-check >>"$LOG_FILE" 2>&1 || return 1
   fi
@@ -119,23 +178,71 @@ run_health_check() {
 }
 
 restart_hud_only() {
-  if [[ -f "$HUD_PID_FILE" ]]; then
-    local old_pid
-    old_pid="$(cat "$HUD_PID_FILE" 2>/dev/null || true)"
-    if [[ -n "$old_pid" && "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
-      local cmdline
-      cmdline="$(tr '\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null || true)"
-      if [[ "$cmdline" == *"dotktop-hud.py"* ]]; then
-        log "INFO" "Reiniciando exclusivamente processo DOTKtop HUD (PID $old_pid)..."
-        kill "$old_pid" 2>/dev/null || true
-        sleep 0.5
-        if [[ -f "$CURRENT_LINK/native/dotktop-hud.py" ]]; then
-          nohup python3 "$CURRENT_LINK/native/dotktop-hud.py" >/dev/null 2>&1 &
-          echo $! > "$HUD_PID_FILE"
-        fi
-      fi
-    fi
+  if [[ ! -f "$HUD_PID_FILE" ]]; then
+    return 0
   fi
+  local old_pid
+  old_pid="$(cat "$HUD_PID_FILE" 2>/dev/null || true)"
+  if [[ -z "$old_pid" || ! "$old_pid" =~ ^[0-9]+$ ]] || ! kill -0 "$old_pid" 2>/dev/null; then
+    return 0
+  fi
+  local cmdline
+  cmdline="$(tr '\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null || true)"
+  if [[ "$cmdline" != *"dotktop-hud.py"* ]]; then
+    return 0
+  fi
+
+  # Revalida lock imediatamente antes de encerrar o HUD
+  local lock_now
+  lock_now="$(check_call_lock)"
+  if [[ "$lock_now" == ACTIVE:* ]]; then
+    log "WARN" "Reinicio do HUD cancelado no último instante ($lock_now)."
+    return 21
+  fi
+
+  local hud_script="$CURRENT_LINK/native/dotktop-hud.py"
+  if [[ ! -f "$hud_script" ]]; then
+    log "ERROR" "Script do HUD ausente em $hud_script."
+    return 1
+  fi
+
+  log "INFO" "Reiniciando exclusivamente processo DOTKtop HUD (PID $old_pid)..."
+  kill "$old_pid" 2>/dev/null || true
+  sleep 0.4
+  if kill -0 "$old_pid" 2>/dev/null; then
+    kill -TERM "$old_pid" 2>/dev/null || true
+    sleep 0.3
+  fi
+
+  nohup python3 "$hud_script" >>"$LOG_FILE" 2>&1 &
+  local new_pid=$!
+  echo "$new_pid" > "$HUD_PID_FILE"
+
+  # Confirma que o novo HUD realmente permaneceu vivo após inicialização
+  sleep 0.6
+  if ! kill -0 "$new_pid" 2>/dev/null; then
+    log "ERROR" "Novo HUD (PID $new_pid) encerrou prematuramente."
+    return 1
+  fi
+  return 0
+}
+
+rollback_to_target() {
+  local target_dir="$1"
+  local fallback_sha="$2"
+  local fallback_ver="$3"
+  if [[ -n "$target_dir" && -d "$target_dir" ]]; then
+    ln -sfn "$target_dir" "$CURRENT_LINK.tmp"
+    mv -Tf "$CURRENT_LINK.tmp" "$CURRENT_LINK"
+    local r_sha r_ver
+    r_sha="$(read_release_meta "$target_dir" sha "$fallback_sha")"
+    r_ver="$(read_release_meta "$target_dir" version "$fallback_ver")"
+    write_version_meta "$r_sha" "$r_ver"
+    restart_hud_only || true
+    log "WARN" "Rollback concluído para $target_dir (v$r_ver · ${r_sha:0:7})."
+    return 0
+  fi
+  return 1
 }
 
 MODE="${1:---check}" # --check | --update | --rollback
@@ -148,19 +255,14 @@ done
 
 REPO_URL="$(read_cfg updater.repoUrl '')"
 BRANCH="$(read_cfg updater.branch 'main')"
-INSTALLED_SHA="$(read_cfg installedSha '0000000000000000000000000000000000000000')"
-INSTALLED_VER="$(read_cfg appVersion '0.2.0')"
+INSTALLED_SHA="$(read_cfg installedSha '')"
+INSTALLED_VER="$(read_cfg appVersion '0.4.0')"
 
 if [[ "$MODE" == "--rollback" ]]; then
   if [[ -L "$PREVIOUS_LINK" && -d "$PREVIOUS_LINK" ]]; then
+    ensure_no_active_call_or_defer "rollback" || exit 21
     PREV_TARGET="$(readlink -f "$PREVIOUS_LINK")"
-    ln -sfn "$PREV_TARGET" "$CURRENT_LINK.tmp"
-    mv -Tf "$CURRENT_LINK.tmp" "$CURRENT_LINK"
-    PREV_SHA="$(read_release_meta "$PREV_TARGET" sha "$INSTALLED_SHA")"
-    PREV_VER="$(read_release_meta "$PREV_TARGET" version "$INSTALLED_VER")"
-    write_version_meta "$PREV_SHA" "$PREV_VER"
-    restart_hud_only
-    log "WARN" "Rollback concluído para $PREV_TARGET (v$PREV_VER · ${PREV_SHA:0:7})."
+    rollback_to_target "$PREV_TARGET" "$INSTALLED_SHA" "$INSTALLED_VER"
     exit 0
   else
     log "ERROR" "Nenhuma versão anterior disponível para rollback."
@@ -202,13 +304,13 @@ if [[ -z "$REMOTE_SHA" ]]; then
   exit 14
 fi
 
-if [[ "$INSTALLED_SHA" == "$REMOTE_SHA" ]]; then
+if [[ -n "$INSTALLED_SHA" && "$INSTALLED_SHA" == "$REMOTE_SHA" ]]; then
   log "INFO" "Atualizado: SHA local e remoto coincidem (${INSTALLED_SHA:0:7}). Nenhum download necessário."
   exit 0
 fi
 
 if [[ "$MODE" == "--check" ]]; then
-  log "INFO" "Atualização disponível: ${INSTALLED_SHA:0:7} -> ${REMOTE_SHA:0:7}"
+  log "INFO" "Atualização disponível: ${INSTALLED_SHA:-indisponivel} -> ${REMOTE_SHA:0:7}"
   exit 20
 fi
 
@@ -242,7 +344,6 @@ if [[ -f "$TMP_STAGE/repo/SHA256SUMS" ]]; then
   }
 fi
 
-# Instala/valida build respeitando o lockfile realmente presente
 if [[ -f "$TMP_STAGE/repo/package.json" ]]; then
   log "INFO" "Validando dependências e build no staging..."
   (
@@ -265,7 +366,6 @@ if [[ -f "$TMP_STAGE/repo/package.json" ]]; then
   }
 fi
 
-# Extrai versão do package.json quando existir
 NEW_VER="$(python3 - "$TMP_STAGE/repo/package.json" "$INSTALLED_VER" <<'PY'
 import json, sys
 try:
@@ -279,12 +379,12 @@ cat > "$TMP_STAGE/repo/release-meta.json" <<EOF
 {
   "version": "$NEW_VER",
   "sha": "$REMOTE_SHA",
+  "shaSource": "git",
   "previousVersion": "$INSTALLED_VER",
   "previousSha": "$INSTALLED_SHA"
 }
 EOF
 
-# Nunca remove o diretório atualmente ativo
 CURRENT_REAL=""
 if [[ -L "$CURRENT_LINK" ]]; then
   CURRENT_REAL="$(readlink -f "$CURRENT_LINK")"
@@ -300,43 +400,14 @@ chmod +x "$NEW_RELEASE/native/"*.sh "$NEW_RELEASE/native/"*.py 2>/dev/null || tr
 
 printf '%s' "$REPO_URL" > "$ORIGIN_LOCK"
 
-# Adia reinício se houver chamada ou trabalho ativo (recupera lock órfão de PID morto antigo)
-if [[ -f "$CALL_LOCK" ]]; then
-  LOCK_STATUS="$(python3 - "$CALL_LOCK" <<'PY'
-import json, os, sys, time
-p = sys.argv[1]
-now = time.time()
-try:
-    data = json.load(open(p, 'r', encoding='utf-8'))
-    pid = data.get('pid')
-    state = data.get('state', 'desconhecido')
-    updated = float(data.get('updatedAt', 0) or 0)
-    alive = isinstance(pid, int) and pid > 0
-    if alive:
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            alive = False
-    if not alive and (now - updated) >= 300:
-        print("STALE")
-    else:
-        print(f"ACTIVE:{state}")
-except Exception:
-    try:
-        age = now - os.stat(p).st_mtime
-        print("STALE" if age >= 300 else "ACTIVE:desconhecido")
-    except Exception:
-        print("ACTIVE:desconhecido")
-PY
-)"
-  if [[ "$LOCK_STATUS" == "STALE" ]]; then
-    log "WARN" "Lock órfão recuperado ($CALL_LOCK); prosseguindo com a atualização."
-    rm -f "$CALL_LOCK"
-  else
-    log "WARN" "Atualização ${TARGET_SHORT} (v$NEW_VER) validada em $NEW_RELEASE. Reinício adiado ($LOCK_STATUS)."
-    exit 21
-  fi
+# Valida saúde do novo pacote ANTES de trocar o symlink ativo
+if ! run_health_check "$NEW_RELEASE"; then
+  log "ERROR" "Checagem de saúde falhou no release $NEW_RELEASE. Versão atual preservada."
+  exit 19
 fi
+
+# Revalida lock imediatamente antes da troca atômica (evita janela de corrida)
+ensure_no_active_call_or_defer "pré-troca ($TARGET_SHORT)" || exit 21
 
 OLD_TARGET="$CURRENT_REAL"
 if [[ -n "$OLD_TARGET" && -d "$OLD_TARGET" ]]; then
@@ -344,25 +415,31 @@ if [[ -n "$OLD_TARGET" && -d "$OLD_TARGET" ]]; then
   mv -Tf "$PREVIOUS_LINK.tmp" "$PREVIOUS_LINK"
 fi
 
-# Troca atômica
 ln -sfn "$NEW_RELEASE" "$CURRENT_LINK.tmp"
 mv -Tf "$CURRENT_LINK.tmp" "$CURRENT_LINK"
 
-# Checagem real de saúde (sintaxe + self-check HUD + self-test monitor)
-if ! run_health_check "$CURRENT_LINK"; then
-  log "ERROR" "Checagem de saúde falhou após troca atômica. Executando rollback automático..."
+write_version_meta "$REMOTE_SHA" "$NEW_VER"
+
+set +e
+restart_hud_only
+RESTART_RC=$?
+set -e
+
+if [[ $RESTART_RC -eq 21 ]]; then
+  log "WARN" "Chamada iniciou durante cutover; rollback de symlink para manter consistência com HUD ativo."
   if [[ -n "$OLD_TARGET" && -d "$OLD_TARGET" ]]; then
     ln -sfn "$OLD_TARGET" "$CURRENT_LINK.tmp"
     mv -Tf "$CURRENT_LINK.tmp" "$CURRENT_LINK"
-    PREV_SHA="$(read_release_meta "$OLD_TARGET" sha "$INSTALLED_SHA")"
-    PREV_VER="$(read_release_meta "$OLD_TARGET" version "$INSTALLED_VER")"
-    write_version_meta "$PREV_SHA" "$PREV_VER"
-    log "WARN" "Rollback automático concluído para $OLD_TARGET (v$PREV_VER · ${PREV_SHA:0:7})."
+    write_version_meta "$INSTALLED_SHA" "$INSTALLED_VER"
   fi
+  exit 21
+fi
+
+if [[ $RESTART_RC -ne 0 ]]; then
+  log "ERROR" "Novo HUD falhou ao iniciar após troca. Executando rollback automático..."
+  rollback_to_target "$OLD_TARGET" "$INSTALLED_SHA" "$INSTALLED_VER" || true
   exit 19
 fi
 
-write_version_meta "$REMOTE_SHA" "$NEW_VER"
-restart_hud_only
 log "INFO" "Atualização concluída atomicamente: v$NEW_VER (${TARGET_SHORT}). Preferências e sessão oficial preservadas."
 exit 0

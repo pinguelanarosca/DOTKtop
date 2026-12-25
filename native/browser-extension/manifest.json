@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DOTKtop Call Monitor (Read-Only)",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Observa somente o estado visível da chamada em chatgpt.com para alertar quedas reais no DOTKtop. Não lê mensagens, cookies, tokens ou áudio.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkxbiq2MPg6K4Ln8KK5On9KGrn1CWgp9FqHP0Ym0KBYH9+MMS1jKV9k+Xed79Rhwuswi1MnzJSFjKWOSvPmCiOB/S4pJ4B0ppqh/gi6NWtxaK9Q98iTMElkDyJ5Xvkhdiyf0607SfNG6yraRcZlMCAJABtgRWTPKE/MwYYbaKK/Ldiw5Z+hgbp1sxUQrusZ2ywuU1W30d9GDk5K5oBExDHWpINlaY248YlIB4g5Z79yYgCGx+/aOynmFaveeYFQWCmB5qKz6Bc5yEOhhdx08IkRprKfsGMlaLHdlJOXTQUdCR357h30N2Z0ABbcbK+dIw7ISCuMe/UVo4VhMtoRVl+QIDAQAB",
   "permissions": ["nativeMessaging"],

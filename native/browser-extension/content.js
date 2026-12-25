@@ -1,12 +1,17 @@
 /**
  * DOTKtop — Observador read-only para https://chatgpt.com/*.
  *
- * Limites estritos de segurança:
- * - NÃO lê conteúdo de mensagens, títulos de conversa ou histórico.
- * - NÃO acessa cookies, tokens ou localStorage da sessão.
- * - NÃO chama getUserMedia, NÃO grava áudio nem intercepta tráfego de rede.
- * - Seletores visíveis da chamada oficial seguem contrato observável sujeito
- *   à homologação final com a conta autenticada do usuário.
+ * Implementação 04:
+ * - Classificação estrita: estados explícitos primeiro, desconexão antes de conexão
+ *   (regex com fronteira de palavra — evita "disconnect" casar com "connect").
+ * - Botão de desligar isolado nunca prova chamada ativa se houver estado explícito de transição/queda.
+ * - Observação restrita de characterData/atributos apenas dentro de contêineres/status de chamada
+ *   (jamais lê mensagens do chat, histórico, cookies, tokens ou áudio).
+ * - Clique em encerrar marca intenção pendente; só confirma user_hangup quando a interface
+ *   realmente remover os controles ou confirmar término (clique abortado mantém a chamada).
+ * - Escopo SPA dinâmico (/dots vs /other + conversationKey sem query/hash).
+ * - Comando attempt_reconnect opcional: aciona apenas controle oficial visível/habilitado
+ *   na mesma conversa, sem recarregar página nem simular sucesso.
  */
 
 (function initDotktopCallObserver() {
@@ -22,6 +27,24 @@
     'button[aria-label*="Desligar chamada" i]',
   ].join(', ');
 
+  const RECONNECT_BTN_SELECTOR = [
+    'button[data-testid="reconnect-call-button"]',
+    'button[data-testid="retry-call-button"]',
+    'button[data-dot-call-action="reconnect"]',
+    'button[aria-label*="Reconnect" i]',
+    'button[aria-label*="Reconectar" i]',
+    'button[aria-label*="Try again" i]',
+    'button[aria-label*="Tentar novamente" i]',
+  ].join(', ');
+
+  const START_CALL_BTN_SELECTOR = [
+    'button[data-testid="start-voice-call-button"]',
+    'button[data-dot-call-action="start-call"]',
+    'button[aria-label*="Start voice" i]',
+    'button[aria-label*="Start call" i]',
+    'button[aria-label*="Iniciar chamada" i]',
+  ].join(', ');
+
   const CALL_CONTAINER_SELECTOR = [
     '[data-testid="voice-call-panel"]',
     '[data-dot-call-panel="true"]',
@@ -29,20 +52,50 @@
     '[role="region"][aria-label*="chamada" i]',
   ].join(', ');
 
-  const CONNECTING_SELECTOR = '[data-testid="voice-call-connecting"], [data-dot-call-state="connecting"]';
-  const RECONNECTING_SELECTOR = '[data-testid="voice-call-reconnecting"], [data-dot-call-state="reconnecting"]';
+  const STATUS_NODE_SELECTOR = [
+    '[data-dot-call-status]',
+    '[data-testid="voice-call-status"]',
+    '[role="status"]',
+  ].join(', ');
+
   const DISCONNECTED_SELECTOR = '[data-testid="voice-call-disconnected"], [data-dot-call-state="disconnected"]';
+  const RECONNECTING_SELECTOR = '[data-testid="voice-call-reconnecting"], [data-dot-call-state="reconnecting"]';
+  const CONNECTING_SELECTOR = '[data-testid="voice-call-connecting"], [data-dot-call-state="connecting"]';
   const ACTIVE_SELECTOR = '[data-testid="voice-call-active"], [data-dot-call-state="active"]';
+
+  const AUTH_ERR_SELECTOR = '[data-dot-call-error="auth"], [data-testid="auth-required-banner"]';
+  const RATE_LIMIT_SELECTOR = '[data-dot-call-error="rate_limit"], [data-testid="rate-limit-banner"]';
+  const SERVICE_ERR_SELECTOR = '[data-dot-call-error="service_unavailable"], [data-testid="service-unavailable-banner"]';
+
+  const RE_DISCONNECTED = /\b(disconnect\w*|desconect\w*|call ended|chamada encerrada|lost connection|conex[ãa]o perdida|offline|failed|falhou)\b/i;
+  const RE_RECONNECTING = /\b(reconnect\w*|reconect\w*)\b/i;
+  const RE_CONNECTING = /\b(connecting|conectando|calling|chamando|ringing|tocando)\b/i;
+  const RE_ACTIVE = /\b(connected|conectad[oa]|active|in call|em chamada|live|ativa)\b/i;
+
+  const RE_AUTH_ERR = /\b(sign in|log in|session expired|unauthorized|fazer login|sess[ãa]o expirada|erro de autentica[çc][ãa]o)\b/i;
+  const RE_RATE_LIMIT = /\b(rate limit|usage limit|too many requests|limite de uso|limite atingido)\b/i;
+  const RE_SERVICE_ERR = /\b(service unavailable|server error|indispon[ií]vel|tente novamente mais tarde)\b/i;
 
   const SESSION_ID =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
       : `dot-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
 
-  const PAGE_SCOPE = window.location.pathname.startsWith('/dots') ? '/dots' : '/other';
+  function getCurrentPageScope() {
+    const p = window.location.pathname || '/';
+    return p === '/dots' || p.startsWith('/dots/') ? '/dots' : '/other';
+  }
 
+  function getCurrentConversationKey() {
+    const p = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
+    return p;
+  }
+
+  let currentPageScope = getCurrentPageScope();
+  let currentConversationKey = getCurrentConversationKey();
   let observedCallState = 'inativa'; // inativa | conectando | ativa | reconectando | desconectada | desconhecido | encerramento_intencional
   let pendingHangupUntil = 0;
+  let pendingHangupTimer = null;
   let missingSignalTimer = null;
   let lastKnownAudioInputCount = null;
   let heartbeatTimer = null;
@@ -65,14 +118,60 @@
     return null;
   }
 
-  function sendToBackground(type, detail) {
+  function findVisibleEnabledButton(selector) {
+    const nodes = document.querySelectorAll(selector);
+    for (const node of nodes) {
+      if (isElementVisible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true') {
+        return node;
+      }
+    }
+    return null;
+  }
+
+  function detectErrorKind(panel) {
+    if (findVisible(AUTH_ERR_SELECTOR)) return 'auth_error';
+    if (findVisible(RATE_LIMIT_SELECTOR)) return 'rate_limit';
+    if (findVisible(SERVICE_ERR_SELECTOR)) return 'service_unavailable';
+    if (panel) {
+      const statusNodes = panel.querySelectorAll(STATUS_NODE_SELECTOR);
+      for (const el of statusNodes) {
+        if (!isElementVisible(el)) continue;
+        const txt = `${el.getAttribute('data-dot-call-status') || ''} ${el.textContent || ''}`;
+        if (RE_AUTH_ERR.test(txt)) return 'auth_error';
+        if (RE_RATE_LIMIT.test(txt)) return 'rate_limit';
+        if (RE_SERVICE_ERR.test(txt)) return 'service_unavailable';
+      }
+    }
+    return null;
+  }
+
+  function hasRecoveryControl() {
+    return Boolean(findVisibleEnabledButton(RECONNECT_BTN_SELECTOR) || findVisibleEnabledButton(START_CALL_BTN_SELECTOR));
+  }
+
+  function syncSpaLocation() {
+    const nextScope = getCurrentPageScope();
+    const nextConv = getCurrentConversationKey();
+    const changed = nextScope !== currentPageScope || nextConv !== currentConversationKey;
+    currentPageScope = nextScope;
+    currentConversationKey = nextConv;
+    if (changed) {
+      sendToBackground('scope_changed', `Escopo atualizado para ${nextConv}`);
+    }
+    return changed;
+  }
+
+  function sendToBackground(type, detail, extra) {
     try {
       chrome.runtime.sendMessage({
         type,
         detail: detail || undefined,
         sessionId: SESSION_ID,
-        pageScope: PAGE_SCOPE,
+        pageScope: currentPageScope,
+        conversationKey: currentConversationKey,
+        hasReconnectControl: hasRecoveryControl(),
         timestampMs: Date.now(),
+        ...(extra || {}),
       });
     } catch {
       // Extensão desconectada ou contexto recarregado
@@ -86,10 +185,19 @@
     }
   }
 
+  function clearPendingHangup() {
+    pendingHangupUntil = 0;
+    if (pendingHangupTimer !== null) {
+      window.clearTimeout(pendingHangupTimer);
+      pendingHangupTimer = null;
+    }
+  }
+
   function updateHeartbeat(live) {
     if (live && heartbeatTimer === null) {
       heartbeatTimer = window.setInterval(() => {
         if (observedCallState === 'ativa' || observedCallState === 'conectando' || observedCallState === 'reconectando') {
+          syncSpaLocation();
           sendToBackground('heartbeat');
         }
       }, 15000);
@@ -99,53 +207,92 @@
     }
   }
 
+  function classifyStatusText(rawText) {
+    const text = (rawText || '').trim();
+    if (!text) return null;
+    // Ordem estrita: desconexão -> reconectando -> conectando -> ativa
+    if (RE_DISCONNECTED.test(text)) return 'call_disconnected';
+    if (RE_RECONNECTING.test(text)) return 'call_reconnecting';
+    if (RE_CONNECTING.test(text)) return 'call_connecting';
+    if (RE_ACTIVE.test(text)) return 'call_active';
+    return null;
+  }
+
   function classifyCallDom() {
     const hangupBtn = findVisible(HANGUP_SELECTOR);
     const panel = findVisible(CALL_CONTAINER_SELECTOR);
-    const explicitDisconnected = findVisible(DISCONNECTED_SELECTOR);
-    if (explicitDisconnected) {
-      return { kind: 'call_disconnected', hasControls: Boolean(hangupBtn || panel) };
+    const errorKind = detectErrorKind(panel);
+    const canRecover = hasRecoveryControl();
+
+    if (errorKind === 'auth_error' || errorKind === 'rate_limit' || errorKind === 'service_unavailable') {
+      return {
+        kind: errorKind,
+        hasControls: Boolean(hangupBtn || panel),
+        errorKind,
+        hasReconnectControl: canRecover,
+      };
     }
 
-    const explicitReconnecting = findVisible(RECONNECTING_SELECTOR);
-    if (explicitReconnecting) {
-      return { kind: 'call_reconnecting', hasControls: true };
+    // 1. Estados explícitos por atributo/testid (desconexão sempre tem prioridade)
+    if (findVisible(DISCONNECTED_SELECTOR)) {
+      return { kind: 'call_disconnected', hasControls: Boolean(hangupBtn || panel), errorKind: null, hasReconnectControl: canRecover };
+    }
+    if (findVisible(RECONNECTING_SELECTOR)) {
+      return { kind: 'call_reconnecting', hasControls: true, errorKind: null, hasReconnectControl: canRecover };
+    }
+    if (findVisible(CONNECTING_SELECTOR)) {
+      return { kind: 'call_connecting', hasControls: true, errorKind: null, hasReconnectControl: canRecover };
     }
 
-    const explicitConnecting = findVisible(CONNECTING_SELECTOR);
-    if (explicitConnecting) {
-      return { kind: 'call_connecting', hasControls: true };
-    }
-
-    const explicitActive = findVisible(ACTIVE_SELECTOR);
-    if (explicitActive || hangupBtn) {
-      return { kind: 'call_active', hasControls: true };
-    }
-
+    // 2. Texto/status explícito dentro do painel de chamada (antes de usar hangupBtn como prova)
     if (panel) {
-      const statusEl = panel.querySelector('[data-dot-call-status], [role="status"]');
-      const statusText = statusEl ? (statusEl.getAttribute('data-dot-call-status') || statusEl.textContent || '').toLowerCase() : '';
-      if (statusText.includes('reconnect') || statusText.includes('reconect')) {
-        return { kind: 'call_reconnecting', hasControls: true };
-      }
-      if (statusText.includes('connect') || statusText.includes('conectand')) {
-        return { kind: 'call_connecting', hasControls: true };
-      }
-      if (statusText.includes('disconnect') || statusText.includes('desconect') || statusText.includes('lost') || statusText.includes('perd')) {
-        return { kind: 'call_disconnected', hasControls: true };
+      const statusNodes = panel.querySelectorAll(STATUS_NODE_SELECTOR);
+      for (const statusEl of statusNodes) {
+        if (!isElementVisible(statusEl)) continue;
+        const raw = `${statusEl.getAttribute('data-dot-call-status') || ''} ${statusEl.textContent || ''}`;
+        const textKind = classifyStatusText(raw);
+        if (textKind) {
+          return {
+            kind: textKind,
+            hasControls: true,
+            errorKind: null,
+            hasReconnectControl: canRecover,
+          };
+        }
       }
     }
 
-    return { kind: 'none', hasControls: false };
+    // 3. Apenas se não houver estado explícito conflitante, aceitar indicador ativo ou botão de desligar
+    if (findVisible(ACTIVE_SELECTOR) || hangupBtn) {
+      return { kind: 'call_active', hasControls: true, errorKind: null, hasReconnectControl: canRecover };
+    }
+
+    return { kind: 'none', hasControls: false, errorKind: null, hasReconnectControl: canRecover };
   }
 
-  function evaluateDomTransition() {
+  function evaluateDomTransition(forceEmit = false) {
+    syncSpaLocation();
     const signal = classifyCallDom();
+
+    if (signal.kind === 'auth_error' || signal.kind === 'rate_limit' || signal.kind === 'service_unavailable') {
+      clearMissingTimer();
+      clearPendingHangup();
+      if (forceEmit || observedCallState !== 'desconectada') {
+        observedCallState = 'desconectada';
+        updateHeartbeat(false);
+        const detailMap = {
+          auth_error: 'Erro de autenticação ou sessão expirada detectado no cliente oficial.',
+          rate_limit: 'Limite de uso ou taxa atingido no cliente oficial.',
+          service_unavailable: 'Serviço de chamada indisponível no cliente oficial.',
+        };
+        sendToBackground(signal.kind, detailMap[signal.kind], { errorKind: signal.kind });
+      }
+      return;
+    }
 
     if (signal.kind === 'call_connecting') {
       clearMissingTimer();
-      if (observedCallState !== 'conectando') {
-        pendingHangupUntil = 0;
+      if (forceEmit || observedCallState !== 'conectando') {
         observedCallState = 'conectando';
         updateHeartbeat(true);
         sendToBackground('call_connecting');
@@ -155,8 +302,7 @@
 
     if (signal.kind === 'call_active') {
       clearMissingTimer();
-      if (observedCallState !== 'ativa') {
-        pendingHangupUntil = 0;
+      if (forceEmit || observedCallState !== 'ativa') {
         observedCallState = 'ativa';
         updateHeartbeat(true);
         sendToBackground('call_active');
@@ -166,8 +312,7 @@
 
     if (signal.kind === 'call_reconnecting') {
       clearMissingTimer();
-      if (observedCallState !== 'reconectando') {
-        pendingHangupUntil = 0;
+      if (forceEmit || observedCallState !== 'reconectando') {
         observedCallState = 'reconectando';
         updateHeartbeat(true);
         sendToBackground('call_reconnecting');
@@ -177,10 +322,21 @@
 
     if (signal.kind === 'call_disconnected') {
       clearMissingTimer();
-      if (observedCallState === 'ativa' || observedCallState === 'conectando' || observedCallState === 'reconectando') {
+      const wasLive =
+        observedCallState === 'ativa' ||
+        observedCallState === 'conectando' ||
+        observedCallState === 'reconectando';
+      if (Date.now() <= pendingHangupUntil) {
+        clearPendingHangup();
+        observedCallState = 'encerramento_intencional';
+        updateHeartbeat(false);
+        sendToBackground('user_hangup', 'Encerramento voluntário confirmado pela interface da chamada.');
+        return;
+      }
+      if (wasLive || (forceEmit && observedCallState === 'desconectada')) {
         observedCallState = 'desconectada';
         updateHeartbeat(false);
-        sendToBackground('network_lost', 'Indicador explícito de desconexão na interface da chamada.');
+        sendToBackground('call_disconnected', 'Indicador explícito de desconexão na interface da chamada.');
       }
       return;
     }
@@ -191,14 +347,19 @@
       observedCallState === 'conectando' ||
       observedCallState === 'reconectando';
 
-    if (!wasLive) return;
+    if (!wasLive) {
+      if (forceEmit) {
+        sendToBackground('observer_state', `Estado atual: ${observedCallState}`, { observedState: observedCallState });
+      }
+      return;
+    }
 
     if (Date.now() <= pendingHangupUntil) {
       clearMissingTimer();
-      pendingHangupUntil = 0;
+      clearPendingHangup();
       observedCallState = 'encerramento_intencional';
       updateHeartbeat(false);
-      sendToBackground('user_hangup');
+      sendToBackground('user_hangup', 'Controles da chamada encerrados após ação voluntária.');
       return;
     }
 
@@ -207,21 +368,23 @@
       missingSignalTimer = window.setTimeout(() => {
         missingSignalTimer = null;
         const recheck = classifyCallDom();
-        if (recheck.kind !== 'none') return;
+        if (recheck.kind !== 'none') {
+          evaluateDomTransition();
+          return;
+        }
         if (Date.now() <= pendingHangupUntil) {
-          pendingHangupUntil = 0;
+          clearPendingHangup();
           observedCallState = 'encerramento_intencional';
           updateHeartbeat(false);
-          sendToBackground('user_hangup');
+          sendToBackground('user_hangup', 'Controles da chamada encerrados após ação voluntária.');
           return;
         }
         if (navigator.onLine === false) {
           observedCallState = 'desconectada';
           updateHeartbeat(false);
-          sendToBackground('network_lost', 'Navegador entrou em modo offline após desaparecimento da chamada.');
+          sendToBackground('network_lost', 'Navegador em modo offline após desaparecimento da chamada.');
           return;
         }
-        // Não inventar desconexão confirmada: apenas sinal visível desapareceu
         observedCallState = 'desconhecido';
         updateHeartbeat(false);
         sendToBackground('signal_unavailable', 'Controles visíveis da chamada desapareceram sem encerramento voluntário.');
@@ -229,39 +392,35 @@
     }
   }
 
-  function markPotentialHangup(target) {
+  function markHangupIntent(target) {
     if (!target || typeof target.closest !== 'function') return;
-    if (target.closest(HANGUP_SELECTOR)) {
-      pendingHangupUntil = Date.now() + 3500;
+    if (!target.closest(HANGUP_SELECTOR)) return;
+    pendingHangupUntil = Date.now() + 4000;
+    if (pendingHangupTimer !== null) {
+      window.clearTimeout(pendingHangupTimer);
     }
+    // Se os controles ainda estiverem visíveis após o prazo, clique foi abortado/cancelado
+    pendingHangupTimer = window.setTimeout(() => {
+      pendingHangupTimer = null;
+      if (Date.now() > pendingHangupUntil) {
+        pendingHangupUntil = 0;
+        evaluateDomTransition();
+      }
+    }, 4100);
   }
 
-  document.addEventListener('pointerdown', (e) => markPotentialHangup(e.target), true);
+  document.addEventListener('pointerdown', (e) => markHangupIntent(e.target), true);
   document.addEventListener(
     'keydown',
     (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
-        markPotentialHangup(e.target);
+        markHangupIntent(e.target);
       }
     },
     true,
   );
-  document.addEventListener(
-    'click',
-    (e) => {
-      const target = e.target;
-      if (target && typeof target.closest === 'function' && target.closest(HANGUP_SELECTOR)) {
-        pendingHangupUntil = Date.now() + 3500;
-        if (observedCallState === 'ativa' || observedCallState === 'conectando' || observedCallState === 'reconectando' || observedCallState === 'desconhecido') {
-          clearMissingTimer();
-          observedCallState = 'encerramento_intencional';
-          updateHeartbeat(false);
-          sendToBackground('user_hangup');
-        }
-      }
-    },
-    true,
-  );
+  // Click apenas reforça intenção pendente — confirmação só ocorre quando a UI encerrar/desaparecer
+  document.addEventListener('click', (e) => markHangupIntent(e.target), true);
 
   window.addEventListener('offline', () => {
     if (observedCallState === 'ativa' || observedCallState === 'conectando' || observedCallState === 'reconectando' || observedCallState === 'desconhecido') {
@@ -272,11 +431,19 @@
   });
 
   window.addEventListener('online', () => {
-    sendToBackground('network_restored', 'Evento online detectado na aba.');
-    window.setTimeout(evaluateDomTransition, 300);
+    sendToBackground('network_restored', 'Conectividade do navegador restabelecida; aguardando confirmação real da chamada.');
+    window.setTimeout(() => evaluateDomTransition(), 300);
   });
 
-  // pagehide NÃO confirma queda (pode ser reload/navegação); reporta transição incerta
+  window.addEventListener('popstate', () => {
+    syncSpaLocation();
+    evaluateDomTransition();
+  });
+  window.addEventListener('hashchange', () => {
+    syncSpaLocation();
+    evaluateDomTransition();
+  });
+
   window.addEventListener('pagehide', () => {
     const wasLive =
       observedCallState === 'ativa' ||
@@ -312,8 +479,65 @@
     });
   }
 
-  const observer = new MutationObserver(() => {
-    evaluateDomTransition();
+  function isRelevantMutation(mutation) {
+    if (mutation.type !== 'characterData') return true;
+    const node = mutation.target;
+    const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+    if (!el || typeof el.closest !== 'function') return false;
+    return Boolean(el.closest(`${CALL_CONTAINER_SELECTOR}, ${STATUS_NODE_SELECTOR}`));
+  }
+
+  function executeRecoveryAttempt(expectedConversationKey) {
+    syncSpaLocation();
+    if (expectedConversationKey && expectedConversationKey !== currentConversationKey) {
+      return { ok: false, reason: 'conversation_changed' };
+    }
+    const current = classifyCallDom();
+    if (current.kind === 'call_active' || current.kind === 'call_connecting' || current.kind === 'call_reconnecting') {
+      return { ok: false, reason: 'already_live_or_connecting' };
+    }
+    if (current.errorKind) {
+      return { ok: false, reason: current.errorKind };
+    }
+    const btn = findVisibleEnabledButton(RECONNECT_BTN_SELECTOR) || findVisibleEnabledButton(START_CALL_BTN_SELECTOR);
+    if (!btn) {
+      return { ok: false, reason: 'no_control_available' };
+    }
+    btn.click();
+    return { ok: true, action: btn.getAttribute('data-testid') || btn.getAttribute('data-dot-call-action') || 'official_button' };
+  }
+
+  if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage && typeof chrome.runtime.onMessage.addListener === 'function') {
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!msg || typeof msg.cmd !== 'string') return;
+      if (msg.cmd === 'reconfirm_state') {
+        syncSpaLocation();
+        evaluateDomTransition(true);
+        sendResponse({
+          ok: true,
+          sessionId: SESSION_ID,
+          pageScope: currentPageScope,
+          conversationKey: currentConversationKey,
+          observedState: observedCallState,
+          hasReconnectControl: hasRecoveryControl(),
+        });
+        return;
+      }
+      if (msg.cmd === 'attempt_reconnect') {
+        const res = executeRecoveryAttempt(msg.conversationKey);
+        sendResponse(res);
+        return;
+      }
+    });
+  }
+
+  const observer = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      if (isRelevantMutation(m)) {
+        evaluateDomTransition();
+        return;
+      }
+    }
   });
 
   function startObserver() {
@@ -321,8 +545,9 @@
     observer.observe(document.body, {
       childList: true,
       subtree: true,
+      characterData: true,
       attributes: true,
-      attributeFilter: ['aria-label', 'data-dot-call-state', 'data-dot-call-status', 'class', 'hidden', 'style'],
+      attributeFilter: ['aria-label', 'data-dot-call-state', 'data-dot-call-status', 'data-dot-call-error', 'class', 'hidden', 'style', 'disabled', 'aria-disabled'],
     });
     evaluateDomTransition();
   }
@@ -336,8 +561,13 @@
   // Exposição apenas de diagnóstico read-only para testes de fixture DOM
   globalThis.__dotktopDomProbe = {
     classifyCallDom,
+    classifyStatusText,
     evaluateDomTransition,
+    executeRecoveryAttempt,
     getSessionId: () => SESSION_ID,
+    getPageScope: () => currentPageScope,
+    getConversationKey: () => currentConversationKey,
     getObservedState: () => observedCallState,
+    hasPendingHangup: () => Date.now() <= pendingHangupUntil,
   };
 })();
