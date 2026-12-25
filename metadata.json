@@ -1,0 +1,6 @@
+{
+  "name": "Dot Desktop v0.1",
+  "description": "Aplicação desktop e prévia interativa para Ubuntu GNOME Wayland com HUD flutuante, integração oficial ChatGPT Dot, avisos sonoros de conexão e atualizador Git atômico.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

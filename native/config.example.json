@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "appVersion": "0.1.0",
+  "installedSha": "0000000000000000000000000000000000000000",
+  "officialUrl": "https://chatgpt.com/dots",
+  "browserEngine": "google-chrome",
+  "profileDirectory": "Default",
+  "autostart": false,
+  "showTrayIcon": true,
+  "showFloatingHud": true,
+  "alwaysOnTopRequested": false,
+  "globalShortcut": "Super+Alt+D",
+  "openExternalLinksInDefaultBrowser": true,
+  "geometry": {
+    "collapsedX": 28,
+    "collapsedY": 28,
+    "chatWidth": 420,
+    "chatHeight": 600,
+    "monitorIndex": 0,
+    "scaleFactor": 1
+  },
+  "audio": {
+    "enabled": true,
+    "volume": 35,
+    "cooldownSeconds": 12,
+    "distinctReconnectTone": true
+  },
+  "updater": {
+    "repoUrl": "",
+    "branch": "main",
+    "autoCheck": false,
+    "checkIntervalHours": 6,
+    "autoInstall": false
+  }
+}
