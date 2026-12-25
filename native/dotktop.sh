@@ -58,10 +58,6 @@ find_electron() {
     echo "$local_bin"
     return 0
   fi
-  if command -v electron >/dev/null 2>&1; then
-    command -v electron
-    return 0
-  fi
   return 1
 }
 
@@ -86,8 +82,8 @@ fi
 if [[ "$MODE" == "--embedded" || "$MODE" == "embedded" ]]; then
   ELECTRON_BIN="$(find_electron || true)"
   if [[ -z "$ELECTRON_BIN" ]]; then
-    echo "DOTKtop: Electron não encontrado. Instale opcionalmente com:" >&2
-    echo "  npm --prefix \"$SCRIPT_DIR/embedded-shell\" install" >&2
+    echo "DOTKtop: runtime Electron deste release não encontrado em $SCRIPT_DIR/embedded-shell/node_modules/.bin/electron." >&2
+    echo "Execute ./native/install.sh (ou dotktop-updater --update) para instalar o runtime compatível." >&2
     exit 3
   fi
   exec "$ELECTRON_BIN" "$SCRIPT_DIR/embedded-shell" "$@"

@@ -23,6 +23,7 @@ LOG_FILE="$STATE_DIR/updater.log"
 ORIGIN_LOCK="$STATE_DIR/trusted-origin.url"
 CALL_LOCK="$STATE_DIR/active-call.lock"
 HUD_PID_FILE="$STATE_DIR/dotktop-hud.pid"
+EMBEDDED_PID_FILE="$STATE_DIR/dotktop-embedded.pid"
 MUTEX_DIR="$STATE_DIR/updater.mutex"
 
 mkdir -p "$CONFIG_DIR" "$RELEASES_DIR" "$STAGING_DIR" "$STATE_DIR"
@@ -193,53 +194,84 @@ run_health_check() {
   return 0
 }
 
-restart_hud_only() {
-  if [[ ! -f "$HUD_PID_FILE" ]]; then
-    return 0
-  fi
-  local old_pid
-  old_pid="$(cat "$HUD_PID_FILE" 2>/dev/null || true)"
-  if [[ -z "$old_pid" || ! "$old_pid" =~ ^[0-9]+$ ]] || ! kill -0 "$old_pid" 2>/dev/null; then
-    return 0
-  fi
-  local cmdline
-  cmdline="$(tr '\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null || true)"
-  if [[ "$cmdline" != *"dotktop-hud.py"* ]]; then
-    return 0
-  fi
-
-  # Revalida lock imediatamente antes de encerrar o HUD
+restart_active_dotktop_processes() {
+  # Revalida lock imediatamente antes de encerrar qualquer processo DOTKtop
   local lock_now
   lock_now="$(check_call_lock)"
   if [[ "$lock_now" == ACTIVE:* ]]; then
-    log "WARN" "Reinicio do HUD cancelado no último instante ($lock_now)."
+    log "WARN" "Reinício cancelado no último instante ($lock_now)."
     return 21
   fi
 
-  local hud_script="$CURRENT_LINK/native/dotktop-hud.py"
-  if [[ ! -f "$hud_script" ]]; then
-    log "ERROR" "Script do HUD ausente em $hud_script."
-    return 1
+  local restarted_any=0
+
+  # 1. Reinicia processo autônomo incorporado (Electron + WebContentsView), se ativo
+  if [[ -f "$EMBEDDED_PID_FILE" ]]; then
+    local old_emb_pid
+    old_emb_pid="$(cat "$EMBEDDED_PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$old_emb_pid" && "$old_emb_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_emb_pid" 2>/dev/null; then
+      local emb_cmd
+      emb_cmd="$(tr '\0' ' ' < "/proc/$old_emb_pid/cmdline" 2>/dev/null || true)"
+      if [[ "$emb_cmd" == *"embedded-shell"* || "$emb_cmd" == *"dotktop-embedded"* ]]; then
+        local launcher_sh="$CURRENT_LINK/native/dotktop.sh"
+        local electron_bin="$CURRENT_LINK/native/embedded-shell/node_modules/.bin/electron"
+        if [[ ! -f "$launcher_sh" || ! -x "$electron_bin" ]]; then
+          log "ERROR" "Launcher ou runtime Electron ausente em $CURRENT_LINK."
+          return 1
+        fi
+        log "INFO" "Reiniciando exclusivamente DOTKtop autônomo (PID $old_emb_pid)..."
+        kill "$old_emb_pid" 2>/dev/null || true
+        sleep 0.4
+        if kill -0 "$old_emb_pid" 2>/dev/null; then
+          kill -TERM "$old_emb_pid" 2>/dev/null || true
+          sleep 0.3
+        fi
+        nohup bash "$launcher_sh" --embedded >>"$LOG_FILE" 2>&1 &
+        local new_emb_pid=$!
+        echo "$new_emb_pid" > "$EMBEDDED_PID_FILE"
+        sleep 0.6
+        if ! kill -0 "$new_emb_pid" 2>/dev/null; then
+          log "ERROR" "Novo processo DOTKtop autônomo (PID $new_emb_pid) encerrou prematuramente."
+          return 1
+        fi
+        restarted_any=1
+      fi
+    fi
   fi
 
-  log "INFO" "Reiniciando exclusivamente processo DOTKtop HUD (PID $old_pid)..."
-  kill "$old_pid" 2>/dev/null || true
-  sleep 0.4
-  if kill -0 "$old_pid" 2>/dev/null; then
-    kill -TERM "$old_pid" 2>/dev/null || true
-    sleep 0.3
+  # 2. Reinicia processo HUD GTK4 compatível, se ativo
+  if [[ -f "$HUD_PID_FILE" ]]; then
+    local old_pid
+    old_pid="$(cat "$HUD_PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$old_pid" && "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
+      local cmdline
+      cmdline="$(tr '\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null || true)"
+      if [[ "$cmdline" == *"dotktop-hud.py"* ]]; then
+        local hud_script="$CURRENT_LINK/native/dotktop-hud.py"
+        if [[ ! -f "$hud_script" ]]; then
+          log "ERROR" "Script do HUD ausente em $hud_script."
+          return 1
+        fi
+        log "INFO" "Reiniciando exclusivamente processo DOTKtop HUD (PID $old_pid)..."
+        kill "$old_pid" 2>/dev/null || true
+        sleep 0.4
+        if kill -0 "$old_pid" 2>/dev/null; then
+          kill -TERM "$old_pid" 2>/dev/null || true
+          sleep 0.3
+        fi
+        nohup python3 "$hud_script" >>"$LOG_FILE" 2>&1 &
+        local new_pid=$!
+        echo "$new_pid" > "$HUD_PID_FILE"
+        sleep 0.6
+        if ! kill -0 "$new_pid" 2>/dev/null; then
+          log "ERROR" "Novo HUD (PID $new_pid) encerrou prematuramente."
+          return 1
+        fi
+        restarted_any=1
+      fi
+    fi
   fi
 
-  nohup python3 "$hud_script" >>"$LOG_FILE" 2>&1 &
-  local new_pid=$!
-  echo "$new_pid" > "$HUD_PID_FILE"
-
-  # Confirma que o novo HUD realmente permaneceu vivo após inicialização
-  sleep 0.6
-  if ! kill -0 "$new_pid" 2>/dev/null; then
-    log "ERROR" "Novo HUD (PID $new_pid) encerrou prematuramente."
-    return 1
-  fi
   return 0
 }
 
@@ -254,8 +286,8 @@ rollback_to_target() {
     r_sha="$(read_release_meta "$target_dir" sha "$fallback_sha")"
     r_ver="$(read_release_meta "$target_dir" version "$fallback_ver")"
     write_version_meta "$r_sha" "$r_ver"
-    restart_hud_only || true
-    log "WARN" "Rollback concluído para $target_dir (v$r_ver · ${r_sha:0:7})."
+    restart_active_dotktop_processes || true
+    log "WARN" "Rollback concluído para $target_dir (v$r_ver · ${r_sha:0:7}). Perfil isolado e runtime compatível preservados."
     return 0
   fi
   return 1
@@ -382,6 +414,32 @@ if [[ -f "$TMP_STAGE/repo/package.json" ]]; then
   }
 fi
 
+# Instala e valida o runtime Electron isolado no staging ANTES de promover o release
+EMBEDDED_RUNTIME_JSON='{"engine":"electron","ok":false}'
+STAGE_SHELL="$TMP_STAGE/repo/native/embedded-shell"
+if [[ -d "$STAGE_SHELL" ]]; then
+  if [[ ! -f "$STAGE_SHELL/install-runtime.sh" ]]; then
+    log "ERROR" "install-runtime.sh ausente em $STAGE_SHELL. Versão atual preservada."
+    exit 19
+  fi
+  log "INFO" "Instalando e validando runtime Electron via npm ci no staging..."
+  rm -rf "$STAGE_SHELL/node_modules"
+  set +e
+  EMBEDDED_RUNTIME_JSON="$(bash "$STAGE_SHELL/install-runtime.sh" "$STAGE_SHELL" 2>>"$LOG_FILE")"
+  RT_RC=$?
+  set -e
+  if [[ $RT_RC -ne 0 ]]; then
+    log "ERROR" "Instalação/validação do runtime incorporado falhou no staging (exit $RT_RC). Release ativo preservado."
+    exit 19
+  fi
+fi
+
+# Valida saúde do novo pacote ANTES de promover o release ou trocar o symlink ativo
+if ! run_health_check "$TMP_STAGE/repo"; then
+  log "ERROR" "Checagem de saúde falhou no staging. Versão atual preservada."
+  exit 19
+fi
+
 NEW_VER="$(python3 - "$TMP_STAGE/repo/package.json" "$INSTALLED_VER" <<'PY'
 import json, sys
 try:
@@ -391,15 +449,29 @@ except Exception:
 PY
 )"
 
-cat > "$TMP_STAGE/repo/release-meta.json" <<EOF
-{
-  "version": "$NEW_VER",
-  "sha": "$REMOTE_SHA",
-  "shaSource": "git",
-  "previousVersion": "$INSTALLED_VER",
-  "previousSha": "$INSTALLED_SHA"
-}
-EOF
+python3 - "$TMP_STAGE/repo/release-meta.json" "$NEW_VER" "$REMOTE_SHA" "$INSTALLED_VER" "$INSTALLED_SHA" "$EMBEDDED_RUNTIME_JSON" <<'PY'
+import json, sys
+out, ver, sha, pver, psha, emb_raw = sys.argv[1:]
+try:
+    emb = json.loads(emb_raw)
+except Exception:
+    emb = {"engine": "electron", "ok": False}
+with open(out, "w", encoding="utf-8") as fh:
+    json.dump(
+        {
+            "version": ver,
+            "sha": sha,
+            "shaSource": "git",
+            "previousVersion": pver,
+            "previousSha": psha,
+            "embeddedRuntime": emb,
+        },
+        fh,
+        indent=2,
+        ensure_ascii=False,
+    )
+    fh.write("\n")
+PY
 
 CURRENT_REAL=""
 if [[ -L "$CURRENT_LINK" ]]; then
@@ -410,20 +482,15 @@ if [[ -n "$CURRENT_REAL" && "$CURRENT_REAL" == "$NEW_RELEASE" ]]; then
   log "ERROR" "Destino $NEW_RELEASE é o diretório ativo atual. Operação abortada por segurança."
   exit 23
 fi
-rm -rf "$NEW_RELEASE"
-mv "$TMP_STAGE/repo" "$NEW_RELEASE"
-chmod +x "$NEW_RELEASE/native/"*.sh "$NEW_RELEASE/native/"*.py 2>/dev/null || true
-
-printf '%s' "$REPO_URL" > "$ORIGIN_LOCK"
-
-# Valida saúde do novo pacote ANTES de trocar o symlink ativo
-if ! run_health_check "$NEW_RELEASE"; then
-  log "ERROR" "Checagem de saúde falhou no release $NEW_RELEASE. Versão atual preservada."
-  exit 19
-fi
 
 # Revalida lock imediatamente antes da troca atômica (evita janela de corrida)
 ensure_no_active_call_or_defer "pré-troca ($TARGET_SHORT)" || exit 21
+
+rm -rf "$NEW_RELEASE"
+mv "$TMP_STAGE/repo" "$NEW_RELEASE"
+chmod +x "$NEW_RELEASE/native/"*.sh "$NEW_RELEASE/native/"*.py "$NEW_RELEASE/native/embedded-shell/"*.sh 2>/dev/null || true
+
+printf '%s' "$REPO_URL" > "$ORIGIN_LOCK"
 
 OLD_TARGET="$CURRENT_REAL"
 if [[ -n "$OLD_TARGET" && -d "$OLD_TARGET" ]]; then
@@ -437,7 +504,7 @@ mv -Tf "$CURRENT_LINK.tmp" "$CURRENT_LINK"
 write_version_meta "$REMOTE_SHA" "$NEW_VER"
 
 set +e
-restart_hud_only
+restart_active_dotktop_processes
 RESTART_RC=$?
 set -e
 

@@ -99,6 +99,39 @@ def recv_sock_json_until(
     raise AssertionError("Timeout aguardando atualização no socket Unix call-monitor.sock")
 
 
+def make_fake_npm_bin(
+    bin_dir: Path,
+    electron_ver: str = "45.8.2",
+    fail_ci: bool = False,
+    crash_on_launch: bool = False,
+) -> Path:
+    """Cria shim de npm em diretório temporário para testar npm ci isolado sem baixar 120MB."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    npm_path = bin_dir / "npm"
+    if fail_ci:
+        npm_path.write_text("#!/usr/bin/env bash\necho 'simulated npm ci failure' >&2\nexit 1\n", encoding="utf-8")
+    else:
+        body = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'if [[ "${1:-}" == "ci" ]]; then\n'
+            "  mkdir -p node_modules/.bin node_modules/electron\n"
+            f'  printf \'{{"name":"electron","version":"{electron_ver}"}}\\n\' > node_modules/electron/package.json\n'
+            "  cat > node_modules/.bin/electron <<'EL'\n"
+            "#!/usr/bin/env bash\n"
+            f'if [[ "${{1:-}}" == "--version" ]]; then echo "v{electron_ver}"; exit 0; fi\n'
+            + ("exit 1\n" if crash_on_launch else "exec sleep 30\n")
+            + "EL\n"
+            "  chmod +x node_modules/.bin/electron\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        npm_path.write_text(body, encoding="utf-8")
+    npm_path.chmod(0o755)
+    return bin_dir
+
+
 class DotktopRegressionTests(unittest.TestCase):
     def test_01_manifest_permissions_and_id_unchanged(self):
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -119,22 +152,33 @@ class DotktopRegressionTests(unittest.TestCase):
             foreign_manifest = foreign_dir / "org.dotktop.call_monitor.json"
             foreign_manifest.write_text(json.dumps({"name": "org.other.app", "path": "/usr/bin/other", "type": "stdio"}), encoding="utf-8")
 
+            fake_npm = make_fake_npm_bin(tpath / "fake-npm", electron_ver="45.8.2")
             env = {
                 "HOME": str(home),
                 "XDG_CONFIG_HOME": str(cfg_home),
                 "XDG_DATA_HOME": str(data_home),
                 "XDG_STATE_HOME": str(state_home),
-                "PATH": os.environ["PATH"],
+                "PATH": f"{fake_npm}:{os.environ['PATH']}",
             }
             pkg_ver = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["version"]
 
             res = subprocess.run(["bash", str(INSTALL_SH)], env=env, capture_output=True, text=True, check=False)
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             meta = json.loads((data_home / "dotktop" / "current" / "release-meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["version"], pkg_ver)
+            self.assertEqual(meta["embeddedRuntime"]["installedVersion"], "45.8.2")
+            self.assertTrue(meta["embeddedRuntime"]["ok"])
+            self.assertTrue((data_home / "dotktop" / "current" / "native" / "embedded-shell" / "node_modules" / ".bin" / "electron").exists())
             # Sem git no container, NÃO deve inventar SHA zerado nem commit antigo
             self.assertNotEqual(meta["sha"], "0000000000000000000000000000000000000000")
             self.assertEqual(meta["shaSource"], "artifact")
+
+            # Diagnóstico instalado reporta backend efetivo e versão efetiva do Electron
+            poc_res = subprocess.run([sys.executable, str(data_home / "dotktop" / "current" / "native" / "dotktop-poc-check.py"), "--json"], env=env, capture_output=True, text=True, check=True)
+            poc = json.loads(poc_res.stdout)
+            self.assertEqual(poc["activeBackend"], "embedded-electron (45.8.2)")
+            self.assertEqual(poc["engines"]["embeddedElectron"]["effectiveVersion"], "45.8.2")
+            self.assertTrue(poc["engines"]["embeddedElectron"]["versionMatches"])
 
             chrome_manifest = cfg_home / "google-chrome" / "NativeMessagingHosts" / "org.dotktop.call_monitor.json"
             self.assertFalse(chrome_manifest.exists())
@@ -391,12 +435,13 @@ class DotktopRegressionTests(unittest.TestCase):
             sha_v1 = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
             subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
 
+            fake_npm = make_fake_npm_bin(tpath / "fake-npm", electron_ver="45.8.2")
             env = {
                 "HOME": str(home),
                 "XDG_CONFIG_HOME": str(home / ".config"),
                 "XDG_DATA_HOME": str(home / ".local" / "share"),
                 "XDG_STATE_HOME": str(home / ".local" / "state"),
-                "PATH": os.environ["PATH"],
+                "PATH": f"{fake_npm}:{os.environ['PATH']}",
             }
 
             # 1) SHA igual -> exit 0 sem reinstalar
@@ -565,17 +610,114 @@ console.log('BG_V4_ISOLATION_OK');
                 json.dumps({"appVersion": "0.5.0", "installedSha": "", "updater": {"repoUrl": f"file://{remote_bare}", "branch": "main"}}),
                 encoding="utf-8",
             )
+            fake_npm = make_fake_npm_bin(tpath / "fake-npm", electron_ver="45.8.2")
             env = {
                 "HOME": str(home),
                 "XDG_CONFIG_HOME": str(home / ".config"),
                 "XDG_DATA_HOME": str(home / ".local" / "share"),
                 "XDG_STATE_HOME": str(home / ".local" / "state"),
-                "PATH": os.environ["PATH"],
+                "PATH": f"{fake_npm}:{os.environ['PATH']}",
             }
             r_bad_js = subprocess.run(["bash", str(UPDATER_SH), "--update"], env=env, capture_output=True, text=True)
             self.assertEqual(r_bad_js.returncode, 19, r_bad_js.stdout + r_bad_js.stderr)
 
+    def test_08_runtime_install_failure_and_embedded_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            home = tpath / "home"
+            cfg_home = home / ".config"
+            data_home = home / ".local" / "share"
+            state_home = home / ".local" / "state"
+            cfg_dir = cfg_home / "dotktop"
+            state_dir = state_home / "dotktop"
+            profile_dir = data_home / "dotktop" / "embedded-profile"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            state_dir.mkdir(parents=True, exist_ok=True)
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            sentinel = profile_dir / "session-sentinel.txt"
+            sentinel.write_text("user-isolated-profile", encoding="utf-8")
+
+            # 1. Instalação limpa v0.5.0 com runtime OK
+            ok_npm = make_fake_npm_bin(tpath / "npm-ok", electron_ver="45.8.2", crash_on_launch=False)
+            env_ok = {
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(cfg_home),
+                "XDG_DATA_HOME": str(data_home),
+                "XDG_STATE_HOME": str(state_home),
+                "PATH": f"{ok_npm}:{os.environ['PATH']}",
+            }
+            r_inst = subprocess.run(["bash", str(INSTALL_SH)], env=env_ok, capture_output=True, text=True)
+            self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
+            current_link = data_home / "dotktop" / "current"
+            rel_v1 = os.path.realpath(str(current_link))
+
+            # 2. Falha no npm ci durante reinstalação preserva release ativo intacto
+            fail_npm = make_fake_npm_bin(tpath / "npm-fail", fail_ci=True)
+            env_fail = dict(env_ok, PATH=f"{fail_npm}:{os.environ['PATH']}")
+            r_fail = subprocess.run(["bash", str(INSTALL_SH)], env=env_fail, capture_output=True, text=True)
+            self.assertEqual(r_fail.returncode, 19, r_fail.stdout + r_fail.stderr)
+            self.assertEqual(os.path.realpath(str(current_link)), rel_v1)
+
+            # 3. Versão divergente (35.7.5 vs 45.8.2) é rejeitada por install-runtime.sh
+            mismatch_npm = make_fake_npm_bin(tpath / "npm-mismatch", electron_ver="35.7.5")
+            env_mismatch = dict(env_ok, PATH=f"{mismatch_npm}:{os.environ['PATH']}")
+            stage_copy = tpath / "mismatch-shell"
+            shutil.copytree(NATIVE_DIR / "embedded-shell", stage_copy, ignore=shutil.ignore_patterns("node_modules"))
+            r_mis = subprocess.run(
+                ["bash", str(stage_copy / "install-runtime.sh"), str(stage_copy)],
+                env=env_mismatch,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_mis.returncode, 0)
+
+            # 4. Atualização em que o novo processo autônomo falha ao iniciar faz rollback automático
+            # restaurando release anterior + runtime compatível e preservando embedded-profile
+            remote_bare = tpath / "remote.git"
+            work = tpath / "work"
+            subprocess.run(["git", "init", "--bare", str(remote_bare)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(remote_bare), str(work)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.email", "test@dotktop.local"], check=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.name", "DOTKtop Test"], check=True)
+            subprocess.run(["git", "-C", str(work), "checkout", "-b", "main"], check=True, capture_output=True)
+            shutil.copytree(NATIVE_DIR, work / "native", ignore=shutil.ignore_patterns("__pycache__", "tests", "node_modules"))
+            (work / "package.json").write_text(json.dumps({"name": "dotktop", "version": "0.5.1", "scripts": {"build": "true"}}), encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "v0.5.1"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"appVersion": "0.5.0", "installedSha": "", "updater": {"repoUrl": f"file://{remote_bare}", "branch": "main"}}),
+                encoding="utf-8",
+            )
+            crash_npm = make_fake_npm_bin(tpath / "npm-crash", electron_ver="45.8.2", crash_on_launch=True)
+            env_crash = dict(env_ok, PATH=f"{crash_npm}:{os.environ['PATH']}")
+
+            fake_emb = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "embedded-shell"])
+            try:
+                (state_dir / "dotktop-embedded.pid").write_text(str(fake_emb.pid), encoding="utf-8")
+                r_upd = subprocess.run(["bash", str(UPDATER_SH), "--update"], env=env_crash, capture_output=True, text=True)
+                self.assertEqual(r_upd.returncode, 19, r_upd.stdout + r_upd.stderr)
+                self.assertEqual(os.path.realpath(str(current_link)), rel_v1)
+                self.assertTrue((current_link / "native" / "embedded-shell" / "node_modules" / ".bin" / "electron").exists())
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "user-isolated-profile")
+                cfg_after = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg_after["appVersion"], "0.5.0")
+            finally:
+                if fake_emb.poll() is None:
+                    fake_emb.terminate()
+                    fake_emb.wait(timeout=3)
+                # Limpa eventual processo fake_emb reiniciado pelo rollback
+                pid_file = state_dir / "dotktop-embedded.pid"
+                if pid_file.exists():
+                    try:
+                        pid = int(pid_file.read_text(encoding="utf-8").strip())
+                        os.kill(pid, 15)
+                    except Exception:
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 

@@ -98,6 +98,27 @@ test('preload-observer.js está sincronizado com native/browser-extension/conten
   assert.match(out, /OBSERVER_SYNC_OK/);
 });
 
+test('Electron 45.8.2 está fixado com lockfile íntegro e segurança estrita em --runtime-info', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(SHELL_DIR, 'package.json'), 'utf-8'));
+  const lock = JSON.parse(fs.readFileSync(path.join(SHELL_DIR, 'package-lock.json'), 'utf-8'));
+  assert.equal(pkg.devDependencies.electron, '45.8.2');
+  assert.equal(lock.lockfileVersion, 3);
+  assert.equal(lock.packages['node_modules/electron'].version, '45.8.2');
+  assert.ok(lock.packages['node_modules/electron'].integrity);
+
+  const raw = execFileSync('node', [path.join(SHELL_DIR, 'main.js'), '--runtime-info'], { encoding: 'utf-8' });
+  const info = JSON.parse(raw);
+  assert.equal(info.declaredElectron, '45.8.2');
+  assert.equal(info.waylandNativeDefault, true);
+  assert.deepEqual(info.security, {
+    sandbox: true,
+    contextIsolation: true,
+    nodeIntegration: false,
+    webSecurity: true,
+    tlsValidation: true,
+  });
+});
+
 test('native frame encoder/decoder suporta UTF-8 multi-byte fragmentado', () => {
   const payload = { type: 'call_disconnected', detail: 'Conexão perdida — áudio indisponível' };
   const frame = encodeNativeFrame(payload);

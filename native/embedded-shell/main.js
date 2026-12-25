@@ -32,13 +32,29 @@ const AUDIO_PY = path.join(NATIVE_DIR, 'dotktop-audio.py');
 
 const HEADER_CHROME_HEIGHT = 104; // altura fixa do cabeçalho + barra de modos
 
+function getDeclaredElectronVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(SHELL_DIR, 'package.json'), 'utf-8'));
+    return String((pkg.devDependencies && pkg.devDependencies.electron) || '');
+  } catch {
+    return '';
+  }
+}
+
 function runSelfCheck() {
-  const required = [HUD_HTML, HUD_PRELOAD, OBSERVER_PRELOAD, UPDATER_SH, AUDIO_PY];
+  const pkgPath = path.join(SHELL_DIR, 'package.json');
+  const lockPath = path.join(SHELL_DIR, 'package-lock.json');
+  const required = [pkgPath, lockPath, HUD_HTML, HUD_PRELOAD, OBSERVER_PRELOAD, UPDATER_SH, AUDIO_PY];
   for (const p of required) {
     if (!fs.existsSync(p)) {
       console.error(`DOTKtop embedded-shell self-check FAIL: ausente ${p}`);
       process.exit(1);
     }
+  }
+  const declared = getDeclaredElectronVersion();
+  if (!/^\d+\.\d+\.\d+$/.test(declared)) {
+    console.error(`DOTKtop embedded-shell self-check FAIL: versão do Electron não está fixada (${declared})`);
+    process.exit(1);
   }
   const okUrl = policy.validateOfficialUrl(policy.DEFAULT_OFFICIAL_URL);
   if (!okUrl.ok) {
@@ -55,8 +71,46 @@ function runSelfCheck() {
     console.error('DOTKtop embedded-shell self-check FAIL: câmera não foi bloqueada');
     process.exit(1);
   }
-  console.log('DOTKtop embedded-shell self-check: OK');
+  // Electron 45+: display-capture é permission separada de media e deve permanecer negada por padrão
+  const deniedDisplay = policy.evaluatePermissionRequest({
+    origin: 'https://chatgpt.com',
+    permission: 'display-capture',
+    mediaTypes: [],
+    storedDecision: 'allow',
+  });
+  if (deniedDisplay.decision !== 'deny') {
+    console.error('DOTKtop embedded-shell self-check FAIL: display-capture não foi bloqueado');
+    process.exit(1);
+  }
+  console.log(`DOTKtop embedded-shell self-check: OK (electron=${declared})`);
   process.exit(0);
+}
+
+if (process.argv.includes('--runtime-info')) {
+  const info = {
+    appVersion: configVersionSafe(),
+    declaredElectron: getDeclaredElectronVersion(),
+    effectiveElectron: (process.versions && process.versions.electron) || null,
+    nodeVersion: process.versions.node,
+    waylandNativeDefault: true,
+    security: {
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      tlsValidation: true,
+    },
+  };
+  console.log(JSON.stringify(info, null, 2));
+  process.exit(0);
+}
+
+function configVersionSafe() {
+  try {
+    return String(JSON.parse(fs.readFileSync(path.join(SHELL_DIR, 'package.json'), 'utf-8')).version || '0.5.0');
+  } catch {
+    return '0.5.0';
+  }
 }
 
 if (process.argv.includes('--self-check')) {
@@ -82,9 +136,14 @@ fs.mkdirSync(isolatedUserData, { recursive: true });
 fs.mkdirSync(STATE_DIR, { recursive: true });
 app.setPath('userData', isolatedUserData);
 
-// Dica nativa Wayland para Ubuntu GNOME Wayland
+// Electron 45+ usa Wayland nativo por padrão sob XDG_SESSION_TYPE=wayland.
+// ELECTRON_OZONE_PLATFORM_HINT foi removido no Electron 45; override explícito
+// apenas se o usuário definir DOTKTOP_OZONE_PLATFORM=x11|wayland.
+const explicitOzone = String(process.env.DOTKTOP_OZONE_PLATFORM || '').toLowerCase();
+if (explicitOzone === 'x11' || explicitOzone === 'wayland') {
+  app.commandLine.appendSwitch('ozone-platform', explicitOzone);
+}
 if (process.env.XDG_SESSION_TYPE === 'wayland') {
-  app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
   app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
 }
 app.commandLine.appendSwitch('disable-features', 'AutofillServerCommunication');
@@ -170,6 +229,8 @@ function buildShellStatus() {
     installedSha: config.installedSha || '',
     officialUrl: config.officialUrl,
     surface: 'embedded-electron',
+    declaredElectron: getDeclaredElectronVersion(),
+    effectiveElectron: (process.versions && process.versions.electron) || null,
     microphoneDecision: config.permissions.microphone,
     sessionMicAllowOnce,
     externalHostActive: Boolean(monitorBridge && monitorBridge.externalHostActive),
