@@ -1,67 +1,50 @@
-# Dot Desktop v0.1 — Ubuntu GNOME Wayland
+# DOTKtop — Ubuntu GNOME Wayland
 
-Aplicação desktop dedicada ao seu **Dot existente do ChatGPT** (`https://chatgpt.com/dots`), com foco em privacidade, simplicidade e compatibilidade realista com **Ubuntu GNOME Wayland**.
+HUD flutuante nativo e dedicado ao seu **Dot oficial do ChatGPT** (`https://chatgpt.com/dots`), preservando integralmente perfis do Chrome/Chromium, **Codex Ponte Dot** e o Codex de execução.
 
-## Princípios de segurança e isolamento
-- Nenhum proxy, interceptação de sessão, cópia de cookies/tokens, scraping privado ou chave de API.
-- Não cria outro agente ou chatbot e não usa Gemini para imitar o Dot.
-- Não depende de `iframe`. Abre a conversa oficial em janela independente Chrome/Chromium (`--app=`) reutilizando o perfil selecionado por você.
-- Preserva integralmente o Codex Ponte Dot, o Codex de execução e os perfis do navegador.
-- Configuração local XDG em `~/.config/dot-desktop/config.json` sem credenciais, sessões ou histórico de conversa.
+## Identidade e correções da Implementação 02
+- Nome definitivo: **DOTKtop** (ícone próprio de boina em `native/assets/dotktop-icon.png`).
+- **Correção de symlink**: `dotktop.sh` usa `readlink -f "$0"` antes de carregar `dotktop-hud.py` (corrige o bug em `~/.local/bin/dot-desktop`).
+- **HUD nativo estilizado**: `dotktop-hud.py` usa GTK 4 + CSS grafite quase preto com avatar real de boina, 4 estados (`Recolhido`, `Chat`, `Chamada`, `Ajustes`) e botões ligados diretamente ao `dotktop-updater.sh`.
+- **Atualizador real (`https://github.com/pinguelanarosca/DOTKtop.git`, branch `main`)**:
+  - Mutex contra execução concorrente;
+  - Nunca remove o diretório atualmente ativo;
+  - Detecta lockfile real (`package-lock.json` → `npm ci`, `bun.lock` → `bun install --frozen-lockfile`, fallback `npm install`);
+  - Checagem real de saúde (`bash -n`, `py_compile`, `dotktop-hud.py --self-check`, `dotktop-call-monitor.py --self-test`);
+  - Reinício exclusivo do processo `dotktop-hud.py` (via PID file);
+  - Persistência consistente de `appVersion` e `installedSha` na atualização e no rollback.
 
 ## Instalação (escopo do usuário, sem sudo)
 ```bash
 chmod +x native/*.sh native/*.py
 ./native/install.sh
 ```
-Para habilitar autostart opcional em `~/.config/autostart/dot-desktop.desktop`:
-```bash
-./native/install.sh --with-autostart
-```
+O instalador migra de forma não-destrutiva `~/.config/dot-desktop/config.json` para `~/.config/dotktop/config.json` (se existir) e mantém symlink de compatibilidade `dot-desktop -> dotktop`.
 
-## Execução
-- Janela dedicada Chrome/Chromium app-mode:
+## Uso
+- HUD nativo estilizado: `dotktop`
+- Abrir diretamente a janela oficial Chrome/Chromium app-mode: `dotktop --chat`
+- Verificar / atualizar / reverter:
   ```bash
-  dot-desktop
+  dotktop-updater --check
+  dotktop-updater --update
+  dotktop-updater --rollback
   ```
-- HUD leve GTK4 (opcional, se PyGObject/GTK4 estiver instalado):
+- Avisos sonoros discretos:
   ```bash
-  dot-desktop --hud
+  python3 native/dotktop-audio.py disconnected 40
+  python3 native/dotktop-audio.py reconnected 40
+  python3 native/dotktop-audio.py unknown_warning 40
   ```
-- Registrar atalho global no GNOME (opt-in, não sobrescreve atalhos existentes):
+- Auto-teste local do monitor de chamada:
   ```bash
-  ./native/dot-desktop-gnome-hotkey.sh "<Super><Alt>d"
+  python3 native/dotktop-call-monitor.py --self-test
   ```
 
-## Avisos sonoros de chamada
-```bash
-python3 native/dot-desktop-audio.py disconnected 35
-python3 native/dot-desktop-audio.py reconnected 35
-```
-Observação: o cliente oficial do ChatGPT no navegador não expõe uma API pública de estado de chamada para apps externos. Portanto, os avisos sonoros permanecem preparados e não capturam/retransmitem áudio nem inventam estados falsos de conexão.
-
-## Atualizador integrado
-O campo `updater.repoUrl` inicia **vazio** (configuração pendente). Depois de definir um repositório Git HTTPS confiável (ou `file://` para teste local) em `~/.config/dot-desktop/config.json`:
-```bash
-dot-desktop-updater --check
-dot-desktop-updater --update
-dot-desktop-updater --rollback
-```
-- Compara SHAs via `git ls-remote` antes de baixar.
-- Bloqueia em divergência, branch inválida, histórico reescrito ou origem alterada.
-- Se `~/.local/state/dot-desktop/active-call.lock` existir, adia o reinício.
-- Executa troca atômica via symlink (`current` / `previous`) e rollback automático se a validação pós-instalação falhar.
-
-## Desinstalação
-```bash
-./native/uninstall.sh
-```
-Para remover também `~/.config/dot-desktop`:
-```bash
-./native/uninstall.sh --purge-config
-```
+## Extensão read-only opcional (Chrome Native Messaging)
+A pasta `native/browser-extension/` contém uma extensão MV3 mínima restrita a `https://chatgpt.com/*` e `nativeMessaging` (`org.dotktop.call_monitor`). Ela não lê mensagens, tokens, cookies nem captura áudio.
+- **Pendente de homologação no Ubuntu**: confirmar os seletores DOM reais de chamada ativa/desconectada na sua conta ChatGPT autenticada antes de depender da detecção automática da interface oficial.
 
 ## Limitações reais no GNOME Wayland
-1. **Posicionamento absoluto (`x, y`) e "sempre acima"**: o GNOME Shell Wayland impede que aplicativos clientes movam suas próprias janelas para coordenadas arbitrárias ou forcem `keep-above` sem uma extensão do compositor. A alternativa suportada é usar o lançador nativo com atalho global e tamanho inicial (`--window-size=420,600`).
-2. **Sinal confiável de queda/reconexão de chamada**: requer mecanismo suportado pelo cliente oficial; enquanto indisponível, o Dot Desktop preserva a interface oficial sem simular estados.
-3. **Homologação remota**: pendente até a definição do `REPO_URL` Git confiável e execução em Ubuntu GNOME Wayland real.
+1. Clientes Wayland padrão não podem forçar posição absoluta (`x, y`) nem `keep-above` sem extensão do compositor.
+2. Quando não for possível trazer o HUD para primeiro plano em perda confirmada de chamada, a alternativa suportada é a notificação crítica persistente (`notify-send --urgency=critical --expire-time=0`) com ação **Reabrir chamada** + sinal sonoro imediato.

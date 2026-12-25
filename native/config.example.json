@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "appVersion": "0.1.0",
-  "installedSha": "0000000000000000000000000000000000000000",
+  "appVersion": "0.2.0",
+  "installedSha": "9be5a3128bd277138be3935110277e73acd5c83a",
   "officialUrl": "https://chatgpt.com/dots",
   "browserEngine": "google-chrome",
   "profileDirectory": "Default",
@@ -12,7 +12,7 @@
   "globalShortcut": "Super+Alt+D",
   "openExternalLinksInDefaultBrowser": true,
   "geometry": {
-    "collapsedX": 28,
+    "collapsedX": 96,
     "collapsedY": 28,
     "chatWidth": 420,
     "chatHeight": 600,
@@ -21,12 +21,13 @@
   },
   "audio": {
     "enabled": true,
-    "volume": 35,
+    "volume": 40,
     "cooldownSeconds": 12,
-    "distinctReconnectTone": true
+    "distinctReconnectTone": true,
+    "bringToFrontOnDisconnect": true
   },
   "updater": {
-    "repoUrl": "",
+    "repoUrl": "https://github.com/pinguelanarosca/DOTKtop.git",
     "branch": "main",
     "autoCheck": false,
     "checkIntervalHours": 6,

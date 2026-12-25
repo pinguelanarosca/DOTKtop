@@ -11,7 +11,7 @@ export type CallConnectionSignal =
   | 'connection_lost'
   | 'intentional_end';
 
-export type SoundAlertKind = 'disconnected' | 'reconnected';
+export type SoundAlertKind = 'disconnected' | 'reconnected' | 'unknown_warning';
 
 export interface AlertEvaluatorState {
   previousSignal: CallConnectionSignal;
@@ -177,14 +177,19 @@ export function playConnectionAlertTone(
     kind === 'disconnected'
       ? [
           { freq: 520, start: 0, dur: 0.14 },
-          { freq: 360, start: 0.17, dur: 0.22 },
+          { freq: 340, start: 0.17, dur: 0.24 },
         ]
-      : distinctReconnectTone
+      : kind === 'unknown_warning'
         ? [
-            { freq: 440, start: 0, dur: 0.12 },
-            { freq: 620, start: 0.15, dur: 0.20 },
+            { freq: 440, start: 0, dur: 0.1 },
+            { freq: 440, start: 0.16, dur: 0.1 },
           ]
-        : [{ freq: 520, start: 0, dur: 0.18 }];
+        : distinctReconnectTone
+          ? [
+              { freq: 440, start: 0, dur: 0.12 },
+              { freq: 640, start: 0.15, dur: 0.2 },
+            ]
+          : [{ freq: 520, start: 0, dur: 0.18 }];
 
   for (const tone of tones) {
     const osc = ctx.createOscillator();

@@ -5,17 +5,18 @@
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --color-canvas: #060C18;
-  --color-surface: #0C1526;
-  --color-surface-elevated: #111D33;
-  --color-surface-muted: #172540;
-  --color-line: #1E304F;
-  --color-line-strong: #2B4269;
-  --color-ink: #E6EEF8;
-  --color-ink-muted: #94A7C4;
-  --color-ink-subtle: #647A9C;
-  --color-accent: #3B82F6;
-  --color-accent-hover: #2563EB;
+  /* Paleta grafite quase preto conforme referência aprovada (azul apenas em detalhes funcionais) */
+  --color-canvas: #090B10;
+  --color-surface: #11151C;
+  --color-surface-elevated: #161B24;
+  --color-surface-muted: #1D2330;
+  --color-line: #232A37;
+  --color-line-strong: #313B4D;
+  --color-ink: #F1F5F9;
+  --color-ink-muted: #94A3B8;
+  --color-ink-subtle: #64748B;
+  --color-accent: #2F6FED;
+  --color-accent-hover: #255ED1;
 }
 
 @layer base {
@@ -39,6 +40,16 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+@keyframes dot-wave {
+  0%, 100% { transform: scaleY(0.35); }
+  50% { transform: scaleY(1); }
+}
+
+.animate-dot-wave {
+  animation: dot-wave 1.15s ease-in-out infinite;
+  transform-origin: center;
 }
 
 @media (prefers-reduced-motion: reduce) {

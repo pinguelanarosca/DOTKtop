@@ -84,6 +84,6 @@ test('buildChromeAppCommand produces dedicated app-mode launch command', () => {
   assert.ok(cmd.startsWith('google-chrome '));
   assert.ok(cmd.includes('--profile-directory="Default"'));
   assert.ok(cmd.includes('--app="https://chatgpt.com/dots"'));
-  assert.ok(cmd.includes('--class=DotDesktop'));
+  assert.ok(cmd.includes('--class=DOTKtop'));
   assert.ok(cmd.includes('--window-size=420,600'));
 });

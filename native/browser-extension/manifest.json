@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "DOTKtop Call Monitor (Read-Only)",
+  "version": "0.2.0",
+  "description": "Observa somente o estado visível da chamada em chatgpt.com para alertar quedas reais no DOTKtop. Não lê mensagens, cookies, tokens ou áudio.",
+  "permissions": ["nativeMessaging"],
+  "host_permissions": ["https://chatgpt.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { User } from 'lucide-react';
 
-export const DEFAULT_AVATAR_SRC = '/src/assets/images/dot_beret_avatar_1798172454112.jpg';
+export const DEFAULT_AVATAR_SRC = '/assets/dotktop-avatar.png';
 
 interface AvatarMarkProps {
   src?: string;
@@ -13,7 +13,7 @@ interface AvatarMarkProps {
 export function AvatarMark({
   src = DEFAULT_AVATAR_SRC,
   size = 40,
-  alt = 'Avatar do Dot usando boina azul-marinho',
+  alt = 'Avatar do DOTKtop usando boina escura',
   className = '',
 }: AvatarMarkProps) {
   const [failed, setFailed] = useState(false);
@@ -21,10 +21,10 @@ export function AvatarMark({
   return (
     <div
       style={{ width: size, height: size }}
-      className={`relative shrink-0 overflow-hidden rounded-full bg-[#0B1324] ring-1 ring-[#2B4269]/80 ${className}`}
+      className={`relative shrink-0 overflow-hidden rounded-full bg-[#131720] ring-1 ring-[#2B3344] ${className}`}
     >
       {failed ? (
-        <div className="flex h-full w-full items-center justify-center bg-[#111D33] text-[#94A7C4]">
+        <div className="flex h-full w-full items-center justify-center bg-[#161B24] text-[#94A3B8]">
           <User size={Math.round(size * 0.48)} aria-hidden="true" />
         </div>
       ) : (
@@ -33,7 +33,7 @@ export function AvatarMark({
           alt={alt}
           referrerPolicy="no-referrer"
           onError={() => setFailed(true)}
-          className="h-full w-full scale-[1.16] object-cover object-center select-none pointer-events-none"
+          className="h-full w-full scale-[1.06] object-cover object-center select-none pointer-events-none"
         />
       )}
     </div>

@@ -5,7 +5,14 @@ import {
   type DotDesktopConfig,
   type HudViewState,
 } from './lib/config';
-import { DEFAULT_AVATAR_SRC } from './components/AvatarMark';
+import {
+  INITIAL_CALL_SNAPSHOT,
+  transitionCallMonitor,
+  type CallEventType,
+  type CallMonitorSnapshot,
+} from './lib/callMonitor';
+import { playConnectionAlertTone } from './lib/audioAlerts';
+import { AvatarMark, DEFAULT_AVATAR_SRC } from './components/AvatarMark';
 import { DesktopStage } from './components/DesktopStage';
 import { SettingsPanel } from './components/SettingsPanel';
 import { UpdaterPanel } from './components/UpdaterPanel';
@@ -14,11 +21,12 @@ import { ExportModal } from './components/ExportModal';
 
 type AppTab = 'previa' | 'ajustes' | 'atualizador' | 'nativos';
 
-const STORAGE_KEY = 'dot-desktop.xdg-config.v1';
+const STORAGE_KEY = 'dotktop.xdg-config.v2';
+const LEGACY_STORAGE_KEY = 'dot-desktop.xdg-config.v1';
 
 function loadInitialConfig(): DotDesktopConfig {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(STORAGE_KEY) ?? window.localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return INITIAL_CONFIG;
     return sanitizeConfigForExport(JSON.parse(raw));
   } catch {
@@ -31,10 +39,12 @@ export default function App() {
   const [hudState, setHudState] = useState<HudViewState>('chat');
   const [config, setConfig] = useState<DotDesktopConfig>(loadInitialConfig);
   const [avatarSrc, setAvatarSrc] = useState<string>(DEFAULT_AVATAR_SRC);
-  const [activeCallPreview, setActiveCallPreview] = useState(false);
+  const [callSnapshot, setCallSnapshot] = useState<CallMonitorSnapshot>(INITIAL_CALL_SNAPSHOT);
+  const [lastCallFeedback, setLastCallFeedback] = useState(
+    'Aguardando evento sintético ou sinal suportado do cliente oficial.',
+  );
   const [exportOpen, setExportOpen] = useState(false);
 
-  // Persistência local espelhando ~/.config/dot-desktop/config.json (sanitizado)
   useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizeConfigForExport(config)));
@@ -43,7 +53,6 @@ export default function App() {
     }
   }, [config]);
 
-  // Atalho de prévia: Alt+Shift+D alterna entre recolhido e chat sem interceptar campos de texto
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -66,24 +75,51 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [exportOpen]);
 
+  const handleDispatchCallEvent = (type: CallEventType, detail?: string) => {
+    const result = transitionCallMonitor(
+      callSnapshot,
+      {
+        type,
+        source: type === 'user_acknowledge' || type === 'user_reopen_call' || type === 'user_hangup' ? 'user_action' : 'synthetic_test',
+        timestampMs: Date.now(),
+        detail,
+      },
+      {
+        alertsEnabled: config.audio.enabled,
+        cooldownSeconds: config.audio.cooldownSeconds,
+        bringToFrontOnDisconnect: config.audio.bringToFrontOnDisconnect,
+      },
+    );
+    setCallSnapshot(result.snapshot);
+    setLastCallFeedback(
+      result.deduplicated ? `[Idempotente] ${result.reason}` : result.reason,
+    );
+    if (result.shouldPlaySound) {
+      playConnectionAlertTone(result.shouldPlaySound, config.audio.volume, config.audio.distinctReconnectTone);
+    }
+  };
+
+  const activeCallInProgress =
+    callSnapshot.state === 'ativa' ||
+    callSnapshot.state === 'conectando' ||
+    callSnapshot.state === 'reconectando';
+
   return (
-    <div className="min-h-screen bg-[#060C18] text-[#E6EEF8]">
-      {/* Barra superior: 3 zonas limpas */}
-      <header className="border-b border-[#1E304F] bg-[#060C18]/95">
+    <div className="min-h-screen bg-[#090B10] text-[#F1F5F9]">
+      <header className="border-b border-[#232A37] bg-[#090B10]/95">
         <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-8 px-6">
-          {/* Zona 1: wordmark único */}
           <a
             href="#previa"
             onClick={(e) => {
               e.preventDefault();
               setTab('previa');
             }}
-            className="text-lg font-semibold tracking-tight text-white whitespace-nowrap shrink-0"
+            className="flex items-center gap-2.5 text-lg font-semibold tracking-tight text-white whitespace-nowrap shrink-0"
           >
-            Dot Desktop
+            <AvatarMark src={avatarSrc} size={28} />
+            <span>DOTKtop</span>
           </a>
 
-          {/* Zona 2: 4 links concisos */}
           <nav aria-label="Navegação principal" className="hidden sm:flex items-center gap-6 text-sm font-medium">
             {(
               [
@@ -100,8 +136,8 @@ export default function App() {
                 aria-current={tab === item.id ? 'page' : undefined}
                 className={`border-b-2 py-5 transition-colors whitespace-nowrap shrink-0 ${
                   tab === item.id
-                    ? 'border-[#3B82F6] text-white'
-                    : 'border-transparent text-[#94A7C4] hover:text-white'
+                    ? 'border-[#2F6FED] text-white'
+                    : 'border-transparent text-[#94A3B8] hover:text-white'
                 }`}
               >
                 {item.label}
@@ -109,18 +145,16 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zona 3: 1 ação primária */}
           <button
             type="button"
             onClick={() => setExportOpen(true)}
-            className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+            className="rounded-lg bg-[#2F6FED] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#255ED1] whitespace-nowrap shrink-0"
           >
             Exportar pacote
           </button>
         </div>
 
-        {/* Navegação móvel compacta */}
-        <nav aria-label="Navegação móvel" className="flex sm:hidden items-center gap-4 overflow-x-auto border-t border-[#1E304F] px-4 py-2.5 text-xs font-medium">
+        <nav aria-label="Navegação móvel" className="flex sm:hidden items-center gap-4 overflow-x-auto border-t border-[#232A37] px-4 py-2.5 text-xs font-medium">
           {(
             [
               { id: 'previa', label: 'Prévia' },
@@ -134,7 +168,7 @@ export default function App() {
               type="button"
               onClick={() => setTab(item.id)}
               className={`whitespace-nowrap shrink-0 ${
-                tab === item.id ? 'text-white underline underline-offset-4 decoration-[#3B82F6]' : 'text-[#94A7C4]'
+                tab === item.id ? 'text-white underline underline-offset-4 decoration-[#2F6FED]' : 'text-[#94A3B8]'
               }`}
             >
               {item.label}
@@ -149,7 +183,8 @@ export default function App() {
             config={config}
             hudState={hudState}
             avatarSrc={avatarSrc}
-            activeCallPreview={activeCallPreview}
+            callSnapshot={callSnapshot}
+            lastCallFeedback={lastCallFeedback}
             onHudStateChange={setHudState}
             onGeometryChange={(partial) =>
               setConfig((prev) => ({ ...prev, geometry: { ...prev.geometry, ...partial } }))
@@ -157,7 +192,17 @@ export default function App() {
             onToggleAlwaysOnTop={() =>
               setConfig((prev) => ({ ...prev, alwaysOnTopRequested: !prev.alwaysOnTopRequested }))
             }
-            onToggleActiveCallPreview={setActiveCallPreview}
+            onToggleAutostart={() => setConfig((prev) => ({ ...prev, autostart: !prev.autostart }))}
+            onToggleFloatingHud={() =>
+              setConfig((prev) => ({ ...prev, showFloatingHud: !prev.showFloatingHud }))
+            }
+            onToggleBringToFront={() =>
+              setConfig((prev) => ({
+                ...prev,
+                audio: { ...prev.audio, bringToFrontOnDisconnect: !prev.audio.bringToFrontOnDisconnect },
+              }))
+            }
+            onDispatchCallEvent={handleDispatchCallEvent}
             onOpenFullSettings={() => setTab('ajustes')}
             onUpdateAudioVolume={(volume) =>
               setConfig((prev) => ({ ...prev, audio: { ...prev.audio, volume } }))
@@ -165,7 +210,6 @@ export default function App() {
             onToggleAudioEnabled={() =>
               setConfig((prev) => ({ ...prev, audio: { ...prev.audio, enabled: !prev.audio.enabled } }))
             }
-            onToggleAutostart={() => setConfig((prev) => ({ ...prev, autostart: !prev.autostart }))}
           />
         )}
 
@@ -182,7 +226,7 @@ export default function App() {
         {tab === 'atualizador' && (
           <UpdaterPanel
             config={config}
-            activeCallInProgress={activeCallPreview}
+            activeCallInProgress={activeCallInProgress}
             onConfigChange={setConfig}
           />
         )}
@@ -190,10 +234,10 @@ export default function App() {
         {tab === 'nativos' && <NativeFilesPanel />}
       </main>
 
-      <footer className="mt-8 border-t border-[#1E304F]/70 py-5">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-6 text-xs text-[#647A9C]">
-          <span>Dot Desktop v{config.appVersion} · Integração oficial ChatGPT · Sem chaves API</span>
-          <span>Prévia rotulada DEMONSTRAÇÃO · Homologação Ubuntu Wayland pendente</span>
+      <footer className="mt-8 border-t border-[#232A37]/70 py-5">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-6 text-xs text-[#64748B]">
+          <span>DOTKtop v{config.appVersion} · Integração oficial ChatGPT · Sem chaves API</span>
+          <span>Prévia visual sem conexão real · Homologação Ubuntu Wayland pendente</span>
         </div>
       </footer>
 

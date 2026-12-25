@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """
-Dot Desktop v0.1 — Emissor local de avisos sonoros discretos de chamada.
+DOTKtop — Emissor local de avisos sonoros discretos de chamada.
 Usa apenas biblioteca padrão Python (wave/math) + pw-play/paplay/aplay.
 NÃO captura áudio, NÃO grava microfone, NÃO retransmite chamadas.
+
+Perfis distintos:
+- disconnected: dois pulsos suaves descendentes (520Hz -> 340Hz)
+- reconnected: dois pulsos suaves ascendentes (440Hz -> 640Hz)
+- unknown_warning: dois pulsos breves neutros (440Hz -> 440Hz)
 """
 
 import math
@@ -30,7 +35,6 @@ def synth_tone_wav(path: str, notes: list[tuple[float, float]], volume_percent: 
                 env = (total - i) / fade
             sample = amp * env * math.sin(2.0 * math.pi * freq * (i / SAMPLE_RATE))
             frames += struct.pack("<h", int(sample * 32767))
-        # Pequeno silêncio entre pulsos
         frames += b"\x00\x00" * int(SAMPLE_RATE * 0.03)
     with wave.open(path, "wb") as wf:
         wf.setnchannels(1)
@@ -39,13 +43,23 @@ def synth_tone_wav(path: str, notes: list[tuple[float, float]], volume_percent: 
         wf.writeframes(bytes(frames))
 
 
-def play_alert(kind: str, volume_percent: int = 35) -> int:
+def get_notes(kind: str) -> list[tuple[float, float]] | None:
     if kind == "disconnected":
-        notes = [(520.0, 0.14), (360.0, 0.22)]
-    elif kind == "reconnected":
-        notes = [(440.0, 0.12), (620.0, 0.20)]
-    else:
-        print("Uso: dot-desktop-audio.py [disconnected|reconnected] [volume 0-100]", file=sys.stderr)
+        return [(520.0, 0.14), (340.0, 0.24)]
+    if kind == "reconnected":
+        return [(440.0, 0.12), (640.0, 0.20)]
+    if kind == "unknown_warning":
+        return [(440.0, 0.10), (440.0, 0.10)]
+    return None
+
+
+def play_alert(kind: str, volume_percent: int = 40) -> int:
+    notes = get_notes(kind)
+    if notes is None:
+        print(
+            "Uso: dotktop-audio.py [disconnected|reconnected|unknown_warning] [volume 0-100]",
+            file=sys.stderr,
+        )
         return 2
 
     player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
@@ -61,5 +75,5 @@ def play_alert(kind: str, volume_percent: int = 35) -> int:
 
 if __name__ == "__main__":
     alert_kind = sys.argv[1] if len(sys.argv) > 1 else ""
-    vol = int(sys.argv[2]) if len(sys.argv) > 2 else 35
+    vol = int(sys.argv[2]) if len(sys.argv) > 2 else 40
     raise SystemExit(play_alert(alert_kind, vol))

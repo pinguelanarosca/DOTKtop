@@ -1,5 +1,5 @@
 /**
- * Configuração local XDG do Dot Desktop v0.1.
+ * Configuração local XDG do DOTKtop.
  * Nunca armazena credenciais, tokens, cookies, conteúdo de chat ou sessões.
  */
 
@@ -21,6 +21,7 @@ export interface AudioAlertConfig {
   volume: number; // 0..100
   cooldownSeconds: number;
   distinctReconnectTone: boolean;
+  bringToFrontOnDisconnect: boolean;
 }
 
 export interface UpdaterConfig {
@@ -50,10 +51,12 @@ export interface DotDesktopConfig {
 }
 
 export const DEFAULT_OFFICIAL_URL = 'https://chatgpt.com/dots';
-export const DEFAULT_CONFIG_PATH = '~/.config/dot-desktop/config.json';
-export const DEFAULT_AUTOSTART_PATH = '~/.config/autostart/dot-desktop.desktop';
-export const DEFAULT_INSTALL_DIR = '~/.local/share/dot-desktop';
-export const DEFAULT_LOG_PATH = '~/.local/state/dot-desktop/updater.log';
+export const DEFAULT_REPO_URL = 'https://github.com/pinguelanarosca/DOTKtop.git';
+export const DEFAULT_CONFIG_PATH = '~/.config/dotktop/config.json';
+export const LEGACY_CONFIG_PATH = '~/.config/dot-desktop/config.json';
+export const DEFAULT_AUTOSTART_PATH = '~/.config/autostart/dotktop.desktop';
+export const DEFAULT_INSTALL_DIR = '~/.local/share/dotktop';
+export const DEFAULT_LOG_PATH = '~/.local/state/dotktop/updater.log';
 
 export const MIN_CHAT_WIDTH = 340;
 export const MAX_CHAT_WIDTH = 720;
@@ -62,8 +65,8 @@ export const MAX_CHAT_HEIGHT = 820;
 
 export const INITIAL_CONFIG: DotDesktopConfig = {
   schemaVersion: 1,
-  appVersion: '0.1.0',
-  installedSha: '0000000000000000000000000000000000000000',
+  appVersion: '0.2.0',
+  installedSha: '9be5a3128bd277138be3935110277e73acd5c83a',
   officialUrl: DEFAULT_OFFICIAL_URL,
   browserEngine: 'google-chrome',
   profileDirectory: 'Default',
@@ -83,12 +86,13 @@ export const INITIAL_CONFIG: DotDesktopConfig = {
   },
   audio: {
     enabled: true,
-    volume: 35,
+    volume: 40,
     cooldownSeconds: 12,
     distinctReconnectTone: true,
+    bringToFrontOnDisconnect: true,
   },
   updater: {
-    repoUrl: '',
+    repoUrl: DEFAULT_REPO_URL,
     branch: 'main',
     autoCheck: false,
     checkIntervalHours: 6,
@@ -324,6 +328,7 @@ export function sanitizeConfigForExport(input: unknown): DotDesktopConfig {
       volume: clampVolume(stripped.audio?.volume ?? INITIAL_CONFIG.audio.volume),
       cooldownSeconds: Math.min(60, Math.max(3, Math.round(stripped.audio?.cooldownSeconds ?? 12))),
       distinctReconnectTone: stripped.audio?.distinctReconnectTone ?? true,
+      bringToFrontOnDisconnect: stripped.audio?.bringToFrontOnDisconnect ?? true,
     },
     updater: {
       repoUrl:
@@ -350,7 +355,7 @@ export function buildChromeAppCommand(config: DotDesktopConfig): string {
     config.browserEngine,
     `--profile-directory="${safeProfile}"`,
     `--app="${safeUrl}"`,
-    '--class=DotDesktop',
+    '--class=DOTKtop',
     `--window-size=${config.geometry.chatWidth},${config.geometry.chatHeight}`,
   ].join(' ');
 }
