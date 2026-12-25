@@ -62,18 +62,25 @@ def play_alert(kind: str, volume_percent: int = 40) -> int:
         )
         return 2
 
+    volume = max(0, min(100, int(volume_percent)))
+    if volume <= 0:
+        return 0
+
     player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
     if not player:
         print("Nenhum player local encontrado (pw-play/paplay/aplay).", file=sys.stderr)
         return 3
 
     with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
-        synth_tone_wav(tmp.name, notes, volume_percent)
+        synth_tone_wav(tmp.name, notes, volume)
         res = subprocess.run([player, tmp.name], check=False)
         return res.returncode
 
 
 if __name__ == "__main__":
     alert_kind = sys.argv[1] if len(sys.argv) > 1 else ""
-    vol = int(sys.argv[2]) if len(sys.argv) > 2 else 40
+    try:
+        vol = int(sys.argv[2]) if len(sys.argv) > 2 else 40
+    except ValueError:
+        vol = 40
     raise SystemExit(play_alert(alert_kind, vol))

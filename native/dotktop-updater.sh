@@ -300,10 +300,42 @@ chmod +x "$NEW_RELEASE/native/"*.sh "$NEW_RELEASE/native/"*.py 2>/dev/null || tr
 
 printf '%s' "$REPO_URL" > "$ORIGIN_LOCK"
 
-# Adia reinício se houver chamada ou trabalho ativo
+# Adia reinício se houver chamada ou trabalho ativo (recupera lock órfão de PID morto antigo)
 if [[ -f "$CALL_LOCK" ]]; then
-  log "WARN" "Atualização ${TARGET_SHORT} (v$NEW_VER) validada em $NEW_RELEASE. Reinício adiado (chamada ativa)."
-  exit 21
+  LOCK_STATUS="$(python3 - "$CALL_LOCK" <<'PY'
+import json, os, sys, time
+p = sys.argv[1]
+now = time.time()
+try:
+    data = json.load(open(p, 'r', encoding='utf-8'))
+    pid = data.get('pid')
+    state = data.get('state', 'desconhecido')
+    updated = float(data.get('updatedAt', 0) or 0)
+    alive = isinstance(pid, int) and pid > 0
+    if alive:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            alive = False
+    if not alive and (now - updated) >= 300:
+        print("STALE")
+    else:
+        print(f"ACTIVE:{state}")
+except Exception:
+    try:
+        age = now - os.stat(p).st_mtime
+        print("STALE" if age >= 300 else "ACTIVE:desconhecido")
+    except Exception:
+        print("ACTIVE:desconhecido")
+PY
+)"
+  if [[ "$LOCK_STATUS" == "STALE" ]]; then
+    log "WARN" "Lock órfão recuperado ($CALL_LOCK); prosseguindo com a atualização."
+    rm -f "$CALL_LOCK"
+  else
+    log "WARN" "Atualização ${TARGET_SHORT} (v$NEW_VER) validada em $NEW_RELEASE. Reinício adiado ($LOCK_STATUS)."
+    exit 21
+  fi
 fi
 
 OLD_TARGET="$CURRENT_REAL"

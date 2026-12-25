@@ -6,11 +6,14 @@ import installShRaw from '../../native/install.sh?raw';
 import uninstallShRaw from '../../native/uninstall.sh?raw';
 import hudPyRaw from '../../native/dotktop-hud.py?raw';
 import callMonitorPyRaw from '../../native/dotktop-call-monitor.py?raw';
+import callMonitorHostShRaw from '../../native/dotktop-call-monitor-host.sh?raw';
+import registerNativeHostShRaw from '../../native/register-native-host.sh?raw';
 import audioPyRaw from '../../native/dotktop-audio.py?raw';
 import hotkeyShRaw from '../../native/dot-desktop-gnome-hotkey.sh?raw';
 import extManifestRaw from '../../native/browser-extension/manifest.json?raw';
 import extBgRaw from '../../native/browser-extension/background.js?raw';
 import extContentRaw from '../../native/browser-extension/content.js?raw';
+import extReadmeRaw from '../../native/browser-extension/README.md?raw';
 import readmeUbuntuRaw from '../../native/README-UBUNTU.md?raw';
 
 export interface NativeFileEntry {
@@ -27,7 +30,7 @@ export const NATIVE_FILES: NativeFileEntry[] = [
     id: 'hud',
     filename: 'dotktop-hud.py',
     path: 'native/dotktop-hud.py',
-    role: 'HUD nativo estilizado GTK 4 + CSS grafite (4 estados + updater real)',
+    role: 'HUD nativo GTK 4 conectado ao monitor real via socket Unix e call-state.json',
     language: 'python',
     content: hudPyRaw,
   },
@@ -43,15 +46,31 @@ export const NATIVE_FILES: NativeFileEntry[] = [
     id: 'call-monitor',
     filename: 'dotktop-call-monitor.py',
     path: 'native/dotktop-call-monitor.py',
-    role: 'Monitor real de 7 estados da chamada + Native Messaging + notify-send',
+    role: 'Monitor real de 7 estados + Native Messaging + active-call.lock + socket IPC',
     language: 'python',
     content: callMonitorPyRaw,
+  },
+  {
+    id: 'call-monitor-host',
+    filename: 'dotktop-call-monitor-host.sh',
+    path: 'native/dotktop-call-monitor-host.sh',
+    role: 'Wrapper executável Native Messaging (org.dotktop.call_monitor)',
+    language: 'bash',
+    content: callMonitorHostShRaw,
+  },
+  {
+    id: 'register-native-host',
+    filename: 'register-native-host.sh',
+    path: 'native/register-native-host.sh',
+    role: 'Registro opt-in, reversível e no escopo do usuário do host Native Messaging',
+    language: 'bash',
+    content: registerNativeHostShRaw,
   },
   {
     id: 'updater',
     filename: 'dotktop-updater.sh',
     path: 'native/dotktop-updater.sh',
-    role: 'Atualizador Git atômico com mutex, health check e rollback consistente',
+    role: 'Atualizador Git atômico com mutex, recuperação de lock órfão e rollback',
     language: 'bash',
     content: updaterShRaw,
   },
@@ -59,7 +78,7 @@ export const NATIVE_FILES: NativeFileEntry[] = [
     id: 'install',
     filename: 'install.sh',
     path: 'native/install.sh',
-    role: 'Instalador DOTKtop sem sudo com ícone próprio e migração legada',
+    role: 'Instalador DOTKtop sem sudo com --with-extension-host opt-in',
     language: 'bash',
     content: installShRaw,
   },
@@ -67,7 +86,7 @@ export const NATIVE_FILES: NativeFileEntry[] = [
     id: 'uninstall',
     filename: 'uninstall.sh',
     path: 'native/uninstall.sh',
-    role: 'Desinstalador restrito aos arquivos DOTKtop',
+    role: 'Desinstalador restrito aos arquivos e manifests DOTKtop',
     language: 'bash',
     content: uninstallShRaw,
   },
@@ -83,7 +102,7 @@ export const NATIVE_FILES: NativeFileEntry[] = [
     id: 'ext-manifest',
     filename: 'manifest.json',
     path: 'native/browser-extension/manifest.json',
-    role: 'Extensão MV3 read-only opcional (apenas chatgpt.com + nativeMessaging)',
+    role: 'Extensão MV3 read-only com ID fixo (apenas chatgpt.com + nativeMessaging)',
     language: 'json',
     content: extManifestRaw,
   },
@@ -91,7 +110,7 @@ export const NATIVE_FILES: NativeFileEntry[] = [
     id: 'ext-content',
     filename: 'content.js',
     path: 'native/browser-extension/content.js',
-    role: 'Observador read-only de eventos visíveis da chamada (sem ler mensagens)',
+    role: 'Observador read-only de sinais visíveis da chamada (sem ler mensagens)',
     language: 'javascript',
     content: extContentRaw,
   },
@@ -99,9 +118,17 @@ export const NATIVE_FILES: NativeFileEntry[] = [
     id: 'ext-bg',
     filename: 'background.js',
     path: 'native/browser-extension/background.js',
-    role: 'Ponte Chrome Native Messaging sem portas HTTP abertas',
+    role: 'Ponte Chrome Native Messaging com isolamento por tabId + sessionId',
     language: 'javascript',
     content: extBgRaw,
+  },
+  {
+    id: 'ext-readme',
+    filename: 'README.md',
+    path: 'native/browser-extension/README.md',
+    role: 'Guia de carga manual MV3, autorização e verificação do host Native Messaging',
+    language: 'markdown',
+    content: extReadmeRaw,
   },
   {
     id: 'hotkey',
@@ -123,7 +150,7 @@ export const NATIVE_FILES: NativeFileEntry[] = [
     id: 'config',
     filename: 'config.example.json',
     path: 'native/config.example.json',
-    role: 'Modelo XDG DOTKtop v0.2.0 sem credenciais',
+    role: 'Modelo XDG DOTKtop sem credenciais',
     language: 'json',
     content: configExampleRaw,
   },
@@ -131,7 +158,7 @@ export const NATIVE_FILES: NativeFileEntry[] = [
     id: 'readme',
     filename: 'README-UBUNTU.md',
     path: 'native/README-UBUNTU.md',
-    role: 'Guia de instalação, extensão read-only, atualizador e limites Wayland',
+    role: 'Guia de instalação, fluxo ponta a ponta, atualizador e limites Wayland',
     language: 'markdown',
     content: readmeUbuntuRaw,
   },

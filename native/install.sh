@@ -5,6 +5,7 @@
 
 set -euo pipefail
 
+APP_VERSION="0.3.0"
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 BASE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/dotktop"
 BIN_DIR="$HOME/.local/bin"
@@ -18,28 +19,49 @@ AUTOSTART_FILE="$AUTOSTART_DIR/dotktop.desktop"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dotktop"
 ICON_PATH="$BASE_DIR/current/native/assets/dotktop-icon.png"
 
-mkdir -p "$BASE_DIR/releases/0.2.0/native" "$BIN_DIR" "$CONFIG_DIR" "$APP_DIR" "$STATE_DIR"
+WITH_AUTOSTART="false"
+WITH_EXTENSION_HOST="false"
+HOST_FLAGS=()
 
-cp -a "$SCRIPT_DIR/." "$BASE_DIR/releases/0.2.0/native/"
-chmod +x "$BASE_DIR/releases/0.2.0/native/"*.sh "$BASE_DIR/releases/0.2.0/native/"*.py
+for arg in "$@"; do
+  case "$arg" in
+    --with-autostart) WITH_AUTOSTART="true" ;;
+    --with-extension-host) WITH_EXTENSION_HOST="true" ;;
+    --chrome|--chromium|--brave|--all|--force) HOST_FLAGS+=("$arg") ;;
+    -h|--help)
+      cat <<'EOF'
+Uso: install.sh [--with-autostart] [--with-extension-host [--chrome|--chromium|--brave|--all]]
+- Sem --with-extension-host, o host Native Messaging NÃO é registrado automaticamente (opt-in explícito).
+EOF
+      exit 0
+      ;;
+  esac
+done
 
-cat > "$BASE_DIR/releases/0.2.0/release-meta.json" <<'EOF'
+RELEASE_DIR="$BASE_DIR/releases/$APP_VERSION"
+mkdir -p "$RELEASE_DIR/native" "$BIN_DIR" "$CONFIG_DIR" "$APP_DIR" "$STATE_DIR"
+
+cp -a "$SCRIPT_DIR/." "$RELEASE_DIR/native/"
+chmod +x "$RELEASE_DIR/native/"*.sh "$RELEASE_DIR/native/"*.py
+
+cat > "$RELEASE_DIR/release-meta.json" <<EOF
 {
-  "version": "0.2.0",
-  "sha": "9be5a3128bd277138be3935110277e73acd5c83a",
-  "previousVersion": "0.1.0",
-  "previousSha": "0000000000000000000000000000000000000000"
+  "version": "$APP_VERSION",
+  "sha": "0000000000000000000000000000000000000000",
+  "previousVersion": "0.2.0",
+  "previousSha": "9be5a3128bd277138be3935110277e73acd5c83a"
 }
 EOF
 
-if [[ ! -L "$BASE_DIR/current" ]]; then
-  ln -sfn "$BASE_DIR/releases/0.2.0" "$BASE_DIR/current"
-fi
+ln -sfn "$RELEASE_DIR" "$BASE_DIR/current.tmp"
+mv -Tf "$BASE_DIR/current.tmp" "$BASE_DIR/current"
 
-# Comandos principais DOTKtop + symlink de compatibilidade dot-desktop
+# Comandos principais DOTKtop + wrapper Native Messaging + symlink de compatibilidade dot-desktop
 ln -sfn "$BASE_DIR/current/native/dotktop.sh" "$BIN_DIR/dotktop"
 ln -sfn "$BASE_DIR/current/native/dotktop-updater.sh" "$BIN_DIR/dotktop-updater"
 ln -sfn "$BASE_DIR/current/native/dotktop-call-monitor.py" "$BIN_DIR/dotktop-call-monitor"
+ln -sfn "$BASE_DIR/current/native/dotktop-call-monitor-host.sh" "$BIN_DIR/dotktop-call-monitor-host"
+ln -sfn "$BASE_DIR/current/native/register-native-host.sh" "$BIN_DIR/dotktop-register-host"
 ln -sfn "$BIN_DIR/dotktop" "$BIN_DIR/dot-desktop"
 
 # Preserva configuração existente ou migra legado sem apagar o arquivo antigo
@@ -67,14 +89,21 @@ Categories=Utility;Network;
 StartupWMClass=DOTKtop
 EOF
 
-if [[ "${1:-}" == "--with-autostart" ]]; then
+if [[ "$WITH_AUTOSTART" == "true" ]]; then
   mkdir -p "$AUTOSTART_DIR"
   cp "$DESKTOP_FILE" "$AUTOSTART_FILE"
 fi
 
-echo "DOTKtop instalado em $BASE_DIR (sem sudo)."
+if [[ "$WITH_EXTENSION_HOST" == "true" ]]; then
+  "$BASE_DIR/current/native/register-native-host.sh" "${HOST_FLAGS[@]}"
+else
+  echo "Host Native Messaging NÃO registrado automaticamente (instalação opt-in)."
+  echo "Para habilitar observação da chamada via extensão Chrome/Chromium, execute:"
+  echo "  $BIN_DIR/dotktop-register-host"
+fi
+
+echo "DOTKtop v$APP_VERSION instalado em $BASE_DIR (sem sudo)."
 echo "Ícone: $ICON_PATH"
 echo "Configuração XDG: $CONFIG_FILE"
 echo "Executar HUD: $BIN_DIR/dotktop"
 echo "Executar chat direto (Chrome app-mode): $BIN_DIR/dotktop --chat"
-echo "Para autostart opcional, passe --with-autostart."

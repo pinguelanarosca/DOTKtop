@@ -6,30 +6,49 @@ Reproduz a identidade visual aprovada (grafite quase preto, azul apenas em detal
 funcionais, avatar real de boina) com os 4 estados em Gtk.Stack:
 1. Recolhido (compacto)
 2. Chat (atalho dedicado para a janela oficial Chrome/Chromium --app=)
-3. Chamada (avatar + estado real do monitor + alerta persistente "Reabrir chamada")
+3. Chamada (avatar + estado real via call-monitor.sock / call-state.json + alerta persistente)
 4. Ajustes & Atualizador (configuração XDG + disparo REAL do dotktop-updater.sh)
 
 Limitações honestas GNOME Wayland:
 - Clientes Wayland padrão não podem forçar posição absoluta (x,y) nem keep-above
-  arbitrário sem extensão do compositor. Alternativa suportada: janela dedicada leve
-  com atalho global GNOME opt-in e notificação crítica persistente em desconexão.
+  arbitrário sem extensão do compositor.
+- Na desconexão confirmada, win.present() solicita atenção do compositor; quando o
+  Wayland apenas exibe aviso de janela pronta, a notificação crítica persistente
+  via notify-send + sinal sonoro garantem que o usuário não continue falando sozinho.
 """
+
+from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
+from typing import Any, Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "dotktop" / "config.json"
-STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "dotktop"
-PID_FILE = STATE_DIR / "dotktop-hud.pid"
 LAUNCHER = SCRIPT_DIR / "dotktop.sh"
 UPDATER = SCRIPT_DIR / "dotktop-updater.sh"
 AUDIO = SCRIPT_DIR / "dotktop-audio.py"
+CALL_MONITOR = SCRIPT_DIR / "dotktop-call-monitor.py"
+HOST_WRAPPER = SCRIPT_DIR / "dotktop-call-monitor-host.sh"
+REGISTER_HOST = SCRIPT_DIR / "register-native-host.sh"
 AVATAR_PATH = SCRIPT_DIR / "assets" / "dotktop-avatar.png"
+
+STALE_HOST_SECONDS = 45.0
+
+STATE_LABELS = {
+    "inativa": "Chamada inativa",
+    "conectando": "Conectando",
+    "ativa": "Ativa",
+    "reconectando": "Reconectando",
+    "desconectada": "Desconectada",
+    "encerramento_intencional": "Encerramento intencional",
+    "desconhecido": "Estado desconhecido",
+}
 
 GTK_CSS = b"""
 window, .dot-shell {
@@ -50,6 +69,30 @@ window, .dot-shell {
 .dot-muted {
   color: #94A3B8;
   font-size: 12px;
+}
+.dot-badge {
+  background: #171C26;
+  border: 1px solid #262E3D;
+  border-radius: 8px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #CBD5E1;
+}
+.dot-badge-live {
+  background: #0F291E;
+  border-color: #15803D;
+  color: #86EFAC;
+}
+.dot-badge-warn {
+  background: #2A1F0B;
+  border-color: #92400E;
+  color: #FDE68A;
+}
+.dot-badge-danger {
+  background: #2A1215;
+  border-color: #991B1B;
+  color: #FCA5A5;
 }
 .dot-btn-primary {
   background: #2F6FED;
@@ -81,40 +124,218 @@ window, .dot-shell {
   background-color: #2A1215;
   border: 1px solid #7F1D1D;
   border-radius: 12px;
-  padding: 10px;
+  padding: 12px;
   color: #FECACA;
+}
+.dot-alert-warning {
+  background-color: #2A1F0B;
+  border: 1px solid #92400E;
+  border-radius: 12px;
+  padding: 12px;
+  color: #FDE68A;
+}
+.dot-alert-info {
+  background-color: #0F1E33;
+  border: 1px solid #1D4ED8;
+  border-radius: 12px;
+  padding: 12px;
+  color: #BFDBFE;
 }
 """
 
 
-def load_config() -> dict:
-    if not CONFIG_PATH.exists():
+def get_config_path() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "dotktop" / "config.json"
+
+
+def get_state_dir() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "dotktop"
+
+
+def load_config(config_path: Optional[Path] = None) -> dict[str, Any]:
+    path = config_path or get_config_path()
+    defaults = {
+        "appVersion": "0.3.0",
+        "installedSha": "0000000",
+        "officialUrl": "https://chatgpt.com/dots",
+        "autostart": False,
+        "alwaysOnTopRequested": False,
+        "globalShortcut": "Super+Alt+D",
+        "audio": {
+            "enabled": True,
+            "volume": 40,
+            "cooldownSeconds": 12,
+            "distinctReconnectTone": True,
+            "bringToFrontOnDisconnect": True,
+        },
+        "updater": {"repoUrl": "https://github.com/pinguelanarosca/DOTKtop.git", "branch": "main"},
+    }
+    if not path.exists():
+        return defaults
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            for key, val in loaded.items():
+                if isinstance(val, dict) and isinstance(defaults.get(key), dict):
+                    merged = dict(defaults[key])
+                    merged.update(val)
+                    defaults[key] = merged
+                else:
+                    defaults[key] = val
+        return defaults
+    except Exception:
+        return defaults
+
+
+def _is_pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def read_call_state_file(state_dir: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    state_file = (state_dir or get_state_dir()) / "call-state.json"
+    if not state_file.exists():
+        return None
+    try:
+        return json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def send_monitor_command(cmd_name: str, state_dir: Optional[Path] = None) -> bool:
+    sdir = state_dir or get_state_dir()
+    sock_path = sdir / "call-monitor.sock"
+    if sock_path.exists():
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(0.8)
+        try:
+            sock.connect(str(sock_path))
+            # Lê snapshot inicial enviado na conexão para não confundir com a confirmação
+            try:
+                sock.recv(4096)
+            except socket.timeout:
+                pass
+            sock.sendall((json.dumps({"cmd": cmd_name}) + "\n").encode("utf-8"))
+            try:
+                sock.recv(4096)
+            except socket.timeout:
+                pass
+            return True
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    # Fallback se o host Native Messaging não estiver conectado em socket (ex.: após queda/crash do Chrome)
+    cli_flag = {"acknowledge": "--acknowledge", "reopen": "--reopen"}.get(cmd_name)
+    if cli_flag and CALL_MONITOR.exists():
+        try:
+            env = os.environ.copy()
+            env["XDG_STATE_HOME"] = str(sdir.parent)
+            subprocess.run([sys.executable, str(CALL_MONITOR), cli_flag], env=env, capture_output=True, check=False)
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def resolve_hud_display_state(
+    raw_snap: Optional[dict[str, Any]],
+    now: Optional[float] = None,
+    cfg: Optional[dict[str, Any]] = None,
+    pid_alive_fn=_is_pid_alive,
+) -> dict[str, Any]:
+    now_ts = time.time() if now is None else now
+    audio_cfg = (cfg or {}).get("audio") if isinstance((cfg or {}).get("audio"), dict) else {}
+    bring_to_front = bool(audio_cfg.get("bringToFrontOnDisconnect", True))
+
+    if not raw_snap:
         return {
-            "appVersion": "0.2.0",
-            "installedSha": "0000000",
-            "officialUrl": "https://chatgpt.com/dots",
-            "autostart": False,
-            "alwaysOnTopRequested": False,
-            "globalShortcut": "Super+Alt+D",
-            "audio": {"enabled": True, "volume": 40},
-            "updater": {"repoUrl": "https://github.com/pinguelanarosca/DOTKtop.git", "branch": "main"},
+            "state": "inativa",
+            "stateLabel": "Chamada inativa",
+            "causeLabel": "Aguardando sinal suportado do cliente oficial (extensão opt-in ou ações do HUD).",
+            "banner": None,
+            "shouldShowBanner": False,
+            "shouldPresentWindow": False,
+            "lastAlertAt": 0.0,
         }
-    with CONFIG_PATH.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
 
+    state = str(raw_snap.get("state", "inativa"))
+    cause_label = str(raw_snap.get("lastCauseLabel") or "Aguardando sinal suportado.")
+    banner = raw_snap.get("alertBanner") if isinstance(raw_snap.get("alertBanner"), dict) else None
+    updated_at = float(raw_snap.get("updatedAt", 0.0) or 0.0)
+    host_pid = raw_snap.get("hostPid")
+    host_connected = bool(raw_snap.get("hostConnected", False))
+    last_alert_at = float(raw_snap.get("lastAlertAt", 0.0) or 0.0)
 
-def save_config(cfg: dict) -> None:
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with CONFIG_PATH.open("w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
+    # Se uma chamada parecia viva mas o observador caiu ou parou de enviar heartbeat,
+    # sinalizar estado desconhecido honestamente (sem inventar queda confirmada).
+    if state in ("ativa", "conectando", "reconectando"):
+        stale_by_age = updated_at > 0 and (now_ts - updated_at) > STALE_HOST_SECONDS
+        dead_host = (host_pid is not None and not pid_alive_fn(host_pid)) or (not host_connected and stale_by_age)
+        if stale_by_age or dead_host:
+            state = "desconhecido"
+            cause_label = "Observador sem sinal recente; verifique a chamada no cliente oficial."
+            banner = {
+                "title": "Não foi possível confirmar a conexão",
+                "body": "O observador da extensão ficou inativo durante a chamada. Confira a janela oficial.",
+                "urgency": "warning",
+                "persistent": True,
+                "acknowledged": False,
+                "actionLabel": "Reabrir chamada",
+            }
+
+    acknowledged = bool(banner.get("acknowledged", False)) if banner else True
+    show_banner = bool(banner and not acknowledged)
+    should_present = bool(
+        state == "desconectada"
+        and show_banner
+        and bring_to_front
+        and bool(raw_snap.get("requestForeground", True))
+    )
+
+    return {
+        "state": state,
+        "stateLabel": STATE_LABELS.get(state, state),
+        "causeLabel": cause_label,
+        "banner": banner,
+        "shouldShowBanner": show_banner,
+        "shouldPresentWindow": should_present,
+        "lastAlertAt": last_alert_at,
+    }
 
 
 def run_self_check() -> int:
-    # Verificação real de recursos essenciais do HUD sem exigir sessão gráfica
     assert LAUNCHER.exists(), f"Launcher ausente: {LAUNCHER}"
     assert UPDATER.exists(), f"Updater ausente: {UPDATER}"
     assert AUDIO.exists(), f"Audio ausente: {AUDIO}"
+    assert CALL_MONITOR.exists(), f"Call monitor ausente: {CALL_MONITOR}"
+    assert HOST_WRAPPER.exists(), f"Wrapper Native Messaging ausente: {HOST_WRAPPER}"
+    assert REGISTER_HOST.exists(), f"Script de registro Native Messaging ausente: {REGISTER_HOST}"
+
+    # Verifica resolução de estado offline/desconhecido em modo headless
+    d1 = resolve_hud_display_state(None, now=100.0)
+    assert d1["state"] == "inativa" and not d1["shouldShowBanner"]
+    d2 = resolve_hud_display_state(
+        {
+            "state": "ativa",
+            "updatedAt": 10.0,
+            "hostPid": 999999,
+            "hostConnected": True,
+        },
+        now=100.0,
+        pid_alive_fn=lambda _pid: False,
+    )
+    assert d2["state"] == "desconhecido" and d2["shouldShowBanner"]
     print("DOTKtop HUD self-check: OK")
     return 0
 
@@ -135,14 +356,18 @@ def main() -> int:
         subprocess.Popen([str(LAUNCHER), "--chat"], start_new_session=True)
         return 0
 
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    state_dir = get_state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = state_dir / "dotktop-hud.pid"
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
 
     cfg = load_config()
 
     class DotktopHudApp(Gtk.Application):
         def __init__(self):
             super().__init__(application_id="org.dotktop.hud")
+            self._stop_sock = threading.Event()
+            self._last_presented_alert_at = 0.0
 
         def do_activate(self):
             provider = Gtk.CssProvider()
@@ -155,7 +380,7 @@ def main() -> int:
 
             win = Gtk.ApplicationWindow(application=self)
             win.set_title("DOTKtop")
-            win.set_default_size(420, 560)
+            win.set_default_size(420, 580)
             win.add_css_class("dot-shell")
 
             root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -164,13 +389,14 @@ def main() -> int:
             root.set_margin_start(14)
             root.set_margin_end(14)
 
-            # Cabeçalho com avatar de boina
+            # Cabeçalho com avatar de boina + badge em tempo real
             header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             if AVATAR_PATH.exists():
                 pic = Gtk.Picture.new_for_filename(str(AVATAR_PATH))
                 pic.set_size_request(34, 34)
                 header.append(pic)
             title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            title_box.set_hexpand(True)
             lbl_title = Gtk.Label(label="DOTKtop", xalign=0)
             lbl_title.add_css_class("dot-title")
             lbl_sub = Gtk.Label(label="Conversa oficial · HUD nativo", xalign=0)
@@ -178,12 +404,15 @@ def main() -> int:
             title_box.append(lbl_title)
             title_box.append(lbl_sub)
             header.append(title_box)
+
+            lbl_badge = Gtk.Label(label="Chamada inativa")
+            lbl_badge.add_css_class("dot-badge")
+            header.append(lbl_badge)
             root.append(header)
 
             stack = Gtk.Stack()
             stack.set_vexpand(True)
 
-            # Seletor compacto dos 4 estados
             nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             for page_id, label in [
                 ("recolhido", "Recolhido"),
@@ -201,10 +430,13 @@ def main() -> int:
             # 01 RECOLHIDO
             p_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             p_col.add_css_class("dot-card")
+            lbl_col_status = Gtk.Label(label="Estado atual: Chamada inativa", xalign=0, wrap=True)
+            lbl_col_status.add_css_class("dot-muted")
+            p_col.append(Gtk.Label(label=f"Atalho global configurado: {cfg.get('globalShortcut', 'Super+Alt+D')}", xalign=0))
+            p_col.append(lbl_col_status)
             btn_expand = Gtk.Button(label="Abrir Chat Oficial do Dot")
             btn_expand.add_css_class("dot-btn-primary")
             btn_expand.connect("clicked", lambda _b: subprocess.Popen([str(LAUNCHER), "--chat"], start_new_session=True))
-            p_col.append(Gtk.Label(label=f"Atalho global configurado: {cfg.get('globalShortcut', 'Super+Alt+D')}", xalign=0))
             p_col.append(btn_expand)
             stack.add_named(p_col, "recolhido")
 
@@ -229,16 +461,55 @@ def main() -> int:
             p_call.add_css_class("dot-card")
             if AVATAR_PATH.exists():
                 big = Gtk.Picture.new_for_filename(str(AVATAR_PATH))
-                big.set_size_request(112, 112)
+                big.set_size_request(104, 104)
                 big.set_halign(Gtk.Align.CENTER)
                 p_call.append(big)
-            lbl_state = Gtk.Label(label="Estado: aguardando sinal suportado do cliente oficial", wrap=True)
-            lbl_state.add_css_class("dot-muted")
+            lbl_state = Gtk.Label(label="Estado: Chamada inativa", wrap=True, xalign=0)
+            lbl_state.add_css_class("dot-title")
+            lbl_cause = Gtk.Label(label="Aguardando sinal suportado do cliente oficial.", wrap=True, xalign=0)
+            lbl_cause.add_css_class("dot-muted")
             p_call.append(lbl_state)
+            p_call.append(lbl_cause)
+
+            # Banner persistente de alerta real
+            alert_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            alert_box.add_css_class("dot-alert-critical")
+            lbl_alert_title = Gtk.Label(label="", wrap=True, xalign=0)
+            lbl_alert_title.add_css_class("dot-title")
+            lbl_alert_body = Gtk.Label(label="", wrap=True, xalign=0)
+            alert_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+            def on_reopen_clicked(_b):
+                send_monitor_command("reopen", state_dir)
+                subprocess.Popen([str(LAUNCHER), "--reopen-call"], start_new_session=True)
+                apply_raw_snapshot(read_call_state_file(state_dir))
+
+            def on_ack_clicked(_b):
+                send_monitor_command("acknowledge", state_dir)
+                apply_raw_snapshot(read_call_state_file(state_dir))
+
+            btn_alert_reopen = Gtk.Button(label="Reabrir chamada")
+            btn_alert_reopen.add_css_class("dot-btn-primary")
+            btn_alert_reopen.set_hexpand(True)
+            btn_alert_reopen.connect("clicked", on_reopen_clicked)
+
+            btn_alert_ack = Gtk.Button(label="Reconhecer")
+            btn_alert_ack.add_css_class("dot-btn-subtle")
+            btn_alert_ack.connect("clicked", on_ack_clicked)
+
+            alert_actions.append(btn_alert_reopen)
+            alert_actions.append(btn_alert_ack)
+            alert_box.append(lbl_alert_title)
+            alert_box.append(lbl_alert_body)
+            alert_box.append(alert_actions)
+            alert_box.set_visible(False)
+            p_call.append(alert_box)
+
             btn_reopen = Gtk.Button(label="Reabrir chamada no cliente oficial")
             btn_reopen.add_css_class("dot-btn-primary")
-            btn_reopen.connect("clicked", lambda _b: subprocess.Popen([str(LAUNCHER), "--reopen-call"], start_new_session=True))
+            btn_reopen.connect("clicked", on_reopen_clicked)
             p_call.append(btn_reopen)
+
             snd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             for kind, text in [("disconnected", "Testar queda"), ("reconnected", "Testar reconexão")]:
                 b = Gtk.Button(label=text)
@@ -247,7 +518,7 @@ def main() -> int:
                 b.connect(
                     "clicked",
                     lambda _b, k=kind: subprocess.Popen(
-                        [sys.executable, str(AUDIO), k, str(cfg.get("audio", {}).get("volume", 40))],
+                        [sys.executable, str(AUDIO), k, str(load_config().get("audio", {}).get("volume", 40))],
                         start_new_session=True,
                     ),
                 )
@@ -259,7 +530,7 @@ def main() -> int:
             p_cfg = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             p_cfg.add_css_class("dot-card")
             lbl_ver = Gtk.Label(
-                label=f"Versão {cfg.get('appVersion', '0.2.0')} · SHA {str(cfg.get('installedSha', ''))[:7]}",
+                label=f"Versão {cfg.get('appVersion', '0.3.0')} · SHA {str(cfg.get('installedSha', ''))[:7]}",
                 xalign=0,
             )
             lbl_ver.add_css_class("dot-muted")
@@ -295,6 +566,99 @@ def main() -> int:
             p_cfg.append(scroller)
             stack.add_named(p_cfg, "ajustes")
 
+            def apply_raw_snapshot(raw: Optional[dict[str, Any]]) -> bool:
+                current_cfg = load_config()
+                resolved = resolve_hud_display_state(raw, cfg=current_cfg)
+                st = resolved["state"]
+                lbl_badge.set_label(resolved["stateLabel"])
+                for cls in ("dot-badge-live", "dot-badge-warn", "dot-badge-danger"):
+                    lbl_badge.remove_css_class(cls)
+                if st == "ativa":
+                    lbl_badge.add_css_class("dot-badge-live")
+                elif st in ("conectando", "reconectando", "desconhecido"):
+                    lbl_badge.add_css_class("dot-badge-warn")
+                elif st == "desconectada":
+                    lbl_badge.add_css_class("dot-badge-danger")
+
+                lbl_state.set_label(f"Estado: {resolved['stateLabel']}")
+                lbl_cause.set_label(resolved["causeLabel"])
+                lbl_col_status.set_label(f"Estado atual: {resolved['stateLabel']}")
+
+                if resolved["shouldShowBanner"] and resolved["banner"]:
+                    b = resolved["banner"]
+                    for cls in ("dot-alert-critical", "dot-alert-warning", "dot-alert-info"):
+                        alert_box.remove_css_class(cls)
+                    urgency = b.get("urgency", "info")
+                    if urgency == "critical":
+                        alert_box.add_css_class("dot-alert-critical")
+                    elif urgency == "warning":
+                        alert_box.add_css_class("dot-alert-warning")
+                    else:
+                        alert_box.add_css_class("dot-alert-info")
+                    lbl_alert_title.set_label(str(b.get("title", "Aviso de chamada")))
+                    lbl_alert_body.set_label(str(b.get("body", "")))
+                    alert_box.set_visible(True)
+                else:
+                    alert_box.set_visible(False)
+
+                if resolved["shouldPresentWindow"] and resolved["lastAlertAt"] > self._last_presented_alert_at:
+                    self._last_presented_alert_at = resolved["lastAlertAt"]
+                    stack.set_visible_child_name("chamada")
+                    win.present()
+
+                return False
+
+            def socket_listener():
+                sock_path = state_dir / "call-monitor.sock"
+                buf = ""
+                while not self._stop_sock.is_set():
+                    if not sock_path.exists():
+                        time.sleep(0.8)
+                        continue
+                    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    client.settimeout(2.0)
+                    try:
+                        client.connect(str(sock_path))
+                        while not self._stop_sock.is_set():
+                            try:
+                                data = client.recv(4096)
+                            except socket.timeout:
+                                continue
+                            if not data:
+                                break
+                            buf += data.decode("utf-8", errors="ignore")
+                            while "\n" in buf:
+                                line, buf = buf.split("\n", 1)
+                                line = line.strip()
+                                if not line:
+                                    continue
+                                try:
+                                    parsed = json.loads(line)
+                                    GLib.idle_add(apply_raw_snapshot, parsed)
+                                except Exception:
+                                    pass
+                    except OSError:
+                        time.sleep(0.8)
+                    finally:
+                        try:
+                            client.close()
+                        except OSError:
+                            pass
+
+            def poll_fallback() -> bool:
+                apply_raw_snapshot(read_call_state_file(state_dir))
+                return not self._stop_sock.is_set()
+
+            apply_raw_snapshot(read_call_state_file(state_dir))
+            threading.Thread(target=socket_listener, daemon=True).start()
+            GLib.timeout_add(1200, poll_fallback)
+
+            def on_close_request(_w):
+                self._stop_sock.set()
+                return False
+
+            win.connect("close-request", on_close_request)
+
             stack.set_visible_child_name("chat")
             root.append(stack)
             win.set_child(root)
@@ -303,10 +667,10 @@ def main() -> int:
     try:
         return DotktopHudApp().run(None)
     finally:
-        if PID_FILE.exists():
+        if pid_file.exists():
             try:
-                if PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
-                    PID_FILE.unlink()
+                if pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                    pid_file.unlink()
             except Exception:
                 pass
 

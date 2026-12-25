@@ -2,49 +2,55 @@
 
 HUD flutuante nativo e dedicado ao seu **Dot oficial do ChatGPT** (`https://chatgpt.com/dots`), preservando integralmente perfis do Chrome/Chromium, **Codex Ponte Dot** e o Codex de execução.
 
-## Identidade e correções da Implementação 02
-- Nome definitivo: **DOTKtop** (ícone próprio de boina em `native/assets/dotktop-icon.png`).
-- **Correção de symlink**: `dotktop.sh` usa `readlink -f "$0"` antes de carregar `dotktop-hud.py` (corrige o bug em `~/.local/bin/dot-desktop`).
-- **HUD nativo estilizado**: `dotktop-hud.py` usa GTK 4 + CSS grafite quase preto com avatar real de boina, 4 estados (`Recolhido`, `Chat`, `Chamada`, `Ajustes`) e botões ligados diretamente ao `dotktop-updater.sh`.
-- **Atualizador real (`https://github.com/pinguelanarosca/DOTKtop.git`, branch `main`)**:
-  - Mutex contra execução concorrente;
-  - Nunca remove o diretório atualmente ativo;
-  - Detecta lockfile real (`package-lock.json` → `npm ci`, `bun.lock` → `bun install --frozen-lockfile`, fallback `npm install`);
-  - Checagem real de saúde (`bash -n`, `py_compile`, `dotktop-hud.py --self-check`, `dotktop-call-monitor.py --self-test`);
-  - Reinício exclusivo do processo `dotktop-hud.py` (via PID file);
-  - Persistência consistente de `appVersion` e `installedSha` na atualização e no rollback.
+## Fluxo ponta a ponta da Implementação 03 (Alertas Reais de Chamada)
+```
+content.js (https://chatgpt.com/*, read-only)
+  -> background.js (isolamento por tabId + sessionId)
+  -> org.dotktop.call_monitor (dotktop-call-monitor-host.sh -> dotktop-call-monitor.py --native-messaging)
+  -> ~/.local/state/dotktop/call-state.json (estado atômico)
+     ~/.local/state/dotktop/active-call.lock (lock em ativa/conectando/reconectando/desconhecido)
+     ~/.local/state/dotktop/call-monitor.sock (broadcast em tempo real)
+  -> dotktop-hud.py (banner persistente + Reconhecer + Reabrir chamada + win.present())
+     dotktop-audio.py (volume dinâmico de ~/.config/dotktop/config.json)
+     notify-send --urgency=critical (fallback GNOME Wayland com ação Reabrir chamada)
+```
+
+- **7 estados distintos**: `inativa`, `conectando`, `ativa`, `reconectando`, `desconectada`, `encerramento_intencional`, `desconhecido`.
+- **Zero falsos positivos por silêncio**: `silence_or_pause`, `processing_delay`, `no_response_timeout` e `page_unloading` (reload/navegação) nunca simulam queda confirmada.
+- **Volume `0` e desabilitação respeitados**: `dotktop-call-monitor.py` lê `~/.config/dotktop/config.json` dinamicamente; com `audio.volume = 0` ou `audio.enabled = false`, nenhum processo de áudio é disparado.
 
 ## Instalação (escopo do usuário, sem sudo)
 ```bash
 chmod +x native/*.sh native/*.py
 ./native/install.sh
 ```
-O instalador migra de forma não-destrutiva `~/.config/dot-desktop/config.json` para `~/.config/dotktop/config.json` (se existir) e mantém symlink de compatibilidade `dot-desktop -> dotktop`.
+Para incluir registro opt-in do host Native Messaging no mesmo passo:
+```bash
+./native/install.sh --with-extension-host
+```
+Guia detalhado da extensão MV3 (ID fixo `fcackdgeooilpgnicbdoghhcfgpigbmg`): veja `native/browser-extension/README.md`.
 
-## Uso
+## Uso e Diagnóstico
 - HUD nativo estilizado: `dotktop`
-- Abrir diretamente a janela oficial Chrome/Chromium app-mode: `dotktop --chat`
+- Chat oficial direto (Chrome/Chromium app-mode): `dotktop --chat`
+- Consultar estado persistido e lock atual: `dotktop-call-monitor --status`
+- Reconhecer alerta persistente via CLI: `dotktop-call-monitor --acknowledge`
+- Limpar lock órfão manualmente se necessário: `dotktop-call-monitor --reset-stale`
+- Verificar host Native Messaging registrado: `./native/register-native-host.sh --verify`
 - Verificar / atualizar / reverter:
   ```bash
   dotktop-updater --check
   dotktop-updater --update
   dotktop-updater --rollback
   ```
-- Avisos sonoros discretos:
-  ```bash
-  python3 native/dotktop-audio.py disconnected 40
-  python3 native/dotktop-audio.py reconnected 40
-  python3 native/dotktop-audio.py unknown_warning 40
-  ```
-- Auto-teste local do monitor de chamada:
+- Auto-testes locais (sem GUI):
   ```bash
   python3 native/dotktop-call-monitor.py --self-test
+  python3 native/dotktop-hud.py --self-check
+  python3 native/tests/test_call_monitor_e2e.py
   ```
 
-## Extensão read-only opcional (Chrome Native Messaging)
-A pasta `native/browser-extension/` contém uma extensão MV3 mínima restrita a `https://chatgpt.com/*` e `nativeMessaging` (`org.dotktop.call_monitor`). Ela não lê mensagens, tokens, cookies nem captura áudio.
-- **Pendente de homologação no Ubuntu**: confirmar os seletores DOM reais de chamada ativa/desconectada na sua conta ChatGPT autenticada antes de depender da detecção automática da interface oficial.
-
-## Limitações reais no GNOME Wayland
+## Limitações reais no GNOME Wayland e Homologação
 1. Clientes Wayland padrão não podem forçar posição absoluta (`x, y`) nem `keep-above` sem extensão do compositor.
-2. Quando não for possível trazer o HUD para primeiro plano em perda confirmada de chamada, a alternativa suportada é a notificação crítica persistente (`notify-send --urgency=critical --expire-time=0`) com ação **Reabrir chamada** + sinal sonoro imediato.
+2. Em desconexão confirmada (`bringToFrontOnDisconnect: true`), o HUD solicita foco via `win.present()`, mas o compositor GNOME pode apenas marcar janela pronta; por isso a notificação crítica persistente (`notify-send --urgency=critical --expire-time=0`) + alerta sonoro atuam em conjunto.
+3. **Homologação local do usuário**: a detecção automática de `call_connecting` / `call_active` / `call_reconnecting` no cliente real `https://chatgpt.com/dots` depende de testar os seletores DOM de `content.js` na sessão autenticada do usuário no Ubuntu, pois este ambiente isolado não possui acesso à sua conta ChatGPT nem sessão gráfica GNOME ativa.

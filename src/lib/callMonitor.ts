@@ -35,6 +35,8 @@ export type CallEventType =
   | 'silence_or_pause'
   | 'processing_delay'
   | 'no_response_timeout'
+  | 'heartbeat'
+  | 'page_unloading'
   | 'user_hangup'
   | 'signal_unavailable'
   | 'user_acknowledge'
@@ -141,16 +143,20 @@ export function transitionCallMonitor(
     deduplicated,
   });
 
-  // 1. Silêncio, pausa, processamento e demora de resposta NUNCA indicam queda
+  // 1. Silêncio, pausa, processamento, heartbeat e pagehide NUNCA indicam queda
   if (
     event.type === 'silence_or_pause' ||
     event.type === 'processing_delay' ||
-    event.type === 'no_response_timeout'
+    event.type === 'no_response_timeout' ||
+    event.type === 'heartbeat' ||
+    event.type === 'page_unloading'
   ) {
     const labelMap: Record<typeof event.type, string> = {
       silence_or_pause: 'Silêncio ou pausa observados — chamada preservada.',
       processing_delay: 'Processamento em andamento — não é perda de conexão.',
       no_response_timeout: 'Ausência temporária de resposta — não é perda confirmada de conexão.',
+      heartbeat: current.lastCauseLabel,
+      page_unloading: 'Aba oficial recarregando ou navegando; aguardando sinal.',
     };
     return baseNoAlert(
       {

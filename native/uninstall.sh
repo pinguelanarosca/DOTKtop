@@ -4,6 +4,7 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 BASE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/dotktop"
 BIN_DIR="$HOME/.local/bin"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dotktop"
@@ -22,7 +23,20 @@ if [[ -f "$STATE_DIR/dotktop-hud.pid" ]]; then
   fi
 fi
 
-rm -f "$BIN_DIR/dotktop" "$BIN_DIR/dotktop-updater" "$BIN_DIR/dotktop-call-monitor" "$BIN_DIR/dot-desktop"
+# Remove apenas manifests Native Messaging pertencentes ao DOTKtop (preserva alheios)
+if [[ -x "$BASE_DIR/current/native/register-native-host.sh" ]]; then
+  "$BASE_DIR/current/native/register-native-host.sh" --unregister || true
+elif [[ -x "$SCRIPT_DIR/register-native-host.sh" ]]; then
+  "$SCRIPT_DIR/register-native-host.sh" --unregister || true
+fi
+
+rm -f \
+  "$BIN_DIR/dotktop" \
+  "$BIN_DIR/dotktop-updater" \
+  "$BIN_DIR/dotktop-call-monitor" \
+  "$BIN_DIR/dotktop-call-monitor-host" \
+  "$BIN_DIR/dotktop-register-host" \
+  "$BIN_DIR/dot-desktop"
 rm -f "$APP_FILE" "$AUTOSTART_FILE"
 rm -rf "$BASE_DIR" "$STATE_DIR"
 
